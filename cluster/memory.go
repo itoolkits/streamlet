@@ -1,0 +1,104 @@
+package cluster
+
+import (
+	"context"
+	"sort"
+	"sync"
+	"time"
+)
+
+type MemoryCoordinator struct {
+	mu        sync.RWMutex
+	ttl       time.Duration
+	clock     func() time.Time
+	instances map[string]ServiceInstance
+}
+
+func NewMemoryCoordinator(ttl time.Duration) *MemoryCoordinator {
+	if ttl <= 0 {
+		ttl = 30 * time.Second
+	}
+	return &MemoryCoordinator{ttl: ttl, clock: time.Now, instances: make(map[string]ServiceInstance)}
+}
+
+func (c *MemoryCoordinator) Register(ctx context.Context, instance ServiceInstance) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if instance.UpdatedAt.IsZero() {
+		instance.UpdatedAt = c.clock()
+	}
+	c.instances[instance.ID] = cloneInstance(instance)
+	return nil
+}
+
+func (c *MemoryCoordinator) Heartbeat(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	instance, ok := c.instances[id]
+	if !ok {
+		return nil
+	}
+	instance.UpdatedAt = c.clock()
+	c.instances[id] = instance
+	return nil
+}
+
+func (c *MemoryCoordinator) Unregister(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.instances, id)
+	return nil
+}
+
+func (c *MemoryCoordinator) Instances(ctx context.Context, service string) ([]ServiceInstance, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	now := c.clock()
+	out := make([]ServiceInstance, 0, len(c.instances))
+	for _, instance := range c.instances {
+		if service != "" && instance.Service != service {
+			continue
+		}
+		if c.ttl > 0 && now.Sub(instance.UpdatedAt) > c.ttl {
+			continue
+		}
+		out = append(out, cloneInstance(instance))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (c *MemoryCoordinator) setClock(clock func() time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clock = clock
+}
+
+func cloneInstance(instance ServiceInstance) ServiceInstance {
+	clone := instance
+	if len(instance.Labels) > 0 {
+		clone.Labels = make(map[string]string, len(instance.Labels))
+		for k, v := range instance.Labels {
+			clone.Labels[k] = v
+		}
+	}
+	if len(instance.Meta) > 0 {
+		clone.Meta = make(map[string]string, len(instance.Meta))
+		for k, v := range instance.Meta {
+			clone.Meta[k] = v
+		}
+	}
+	return clone
+}
