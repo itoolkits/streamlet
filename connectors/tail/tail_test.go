@@ -41,6 +41,44 @@ func TestSourceReadsExistingLines(t *testing.T) {
 	}
 }
 
+func TestSourceContinuesAfterDeleteAndRecreate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "input.log")
+	if err := os.WriteFile(path, []byte("one\n"), 0o600); err != nil {
+		t.Fatalf("write initial file: %v", err)
+	}
+	records, stop := runTailSource(t, path)
+	defer stop()
+	expectLine(t, records, "one")
+
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove file: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("two\n"), 0o600); err != nil {
+		t.Fatalf("recreate file: %v", err)
+	}
+	expectLine(t, records, "two")
+}
+
+func TestSourceContinuesAfterRenameAndRecreate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "input.log")
+	if err := os.WriteFile(path, []byte("one\n"), 0o600); err != nil {
+		t.Fatalf("write initial file: %v", err)
+	}
+	records, stop := runTailSource(t, path)
+	defer stop()
+	expectLine(t, records, "one")
+
+	rotated := filepath.Join(dir, "input.log.1")
+	if err := os.Rename(path, rotated); err != nil {
+		t.Fatalf("rename file: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("two\n"), 0o600); err != nil {
+		t.Fatalf("recreate file: %v", err)
+	}
+	expectLine(t, records, "two")
+}
+
 func TestDirSourceDiscoversFiles(t *testing.T) {
 	dir := t.TempDir()
 	source := NewDirSource("tail-dir", &DirSourceConfig{Dirs: []string{dir}, Pattern: "*.log", PollInterval: 20 * time.Millisecond})
@@ -87,5 +125,47 @@ func TestDirSourceDiscoversFiles(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("source did not stop")
+	}
+}
+
+func runTailSource(t *testing.T, path string) (<-chan streamlet.Record, func()) {
+	t.Helper()
+	source := NewSource("tail", &SourceConfig{Paths: []string{path}, Follow: true, PollInterval: 10 * time.Millisecond})
+	ctx, cancel := context.WithCancel(context.Background())
+	records := make(chan streamlet.Record, 8)
+	errs := make(chan error, 1)
+	go func() {
+		errs <- source.Run(ctx, func(record streamlet.Record) error {
+			records <- record
+			return nil
+		})
+	}()
+	stop := func() {
+		cancel()
+		select {
+		case err := <-errs:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatalf("source returned: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("source did not stop")
+		}
+	}
+	return records, stop
+}
+
+func expectLine(t *testing.T, records <-chan streamlet.Record, want string) {
+	t.Helper()
+	select {
+	case record := <-records:
+		line, ok := record.Value.(Line)
+		if !ok {
+			t.Fatalf("value type = %T", record.Value)
+		}
+		if line.Line != want {
+			t.Fatalf("line = %q, want %q", line.Line, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for line %q", want)
 	}
 }

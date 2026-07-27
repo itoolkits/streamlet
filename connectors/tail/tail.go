@@ -140,16 +140,11 @@ func runFiles(ctx context.Context, paths []string, offset int64, whence int, pol
 }
 
 func runFile(ctx context.Context, path string, offset int64, whence int, poll time.Duration, follow bool, key func(Line) string, convert func(Line) (streamlet.Record, error), emit func(streamlet.Record) error) error {
-	file, err := os.Open(path)
+	file, info, err := openTailFile(path, offset, whence, true)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	if offset != 0 || whence != 0 {
-		if _, err := file.Seek(offset, whence); err != nil {
-			return err
-		}
-	}
 	reader := bufio.NewReader(file)
 	for {
 		text, err := reader.ReadString('\n')
@@ -177,7 +172,57 @@ func runFile(ctx context.Context, path string, offset int64, whence int, poll ti
 			return ctx.Err()
 		case <-time.After(poll):
 		}
+		nextFile, nextInfo, changed, err := reopenIfReplaced(path, info)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if !changed {
+			continue
+		}
+		if err := file.Close(); err != nil {
+			return err
+		}
+		file = nextFile
+		info = nextInfo
+		reader = bufio.NewReader(file)
 	}
+}
+
+func openTailFile(path string, offset int64, whence int, applyOffset bool) (*os.File, os.FileInfo, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if applyOffset && (offset != 0 || whence != 0) {
+		if _, err := file.Seek(offset, whence); err != nil {
+			_ = file.Close()
+			return nil, nil, err
+		}
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	return file, info, nil
+}
+
+func reopenIfReplaced(path string, info os.FileInfo) (*os.File, os.FileInfo, bool, error) {
+	current, err := os.Stat(path)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if os.SameFile(info, current) {
+		return nil, info, false, nil
+	}
+	nextFile, nextInfo, err := openTailFile(path, 0, 0, false)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return nextFile, nextInfo, true, nil
 }
 
 func discover(dirs []string, pattern string) ([]string, error) {
