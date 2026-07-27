@@ -492,18 +492,10 @@ func (r *Runtime) runConsumer(ctx context.Context, name string, nr *nodeRuntime,
 				continue
 			}
 			if record.Kind == KindWatermark {
-				if _, isSink := impl.(Sink); isSink {
-					if err := r.consume(ctx, name, impl, record); err != nil {
-						fail(err)
-						r.failNode(nr, err)
-						return
-					}
-				} else {
-					if err := r.forwardControl(ctx, name, record); err != nil {
-						fail(err)
-						r.failNode(nr, err)
-						return
-					}
+				if err := r.consume(ctx, name, impl, record); err != nil {
+					fail(err)
+					r.failNode(nr, err)
+					return
 				}
 				continue
 			}
