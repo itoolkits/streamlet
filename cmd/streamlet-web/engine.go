@@ -445,16 +445,23 @@ func dorisSinkFactory(cluster ClusterConfig, rule Rule) streamlet.Sink {
 	if rule.writeMode() == "direct" {
 		encode = EncodeDirectDorisRecord
 	}
+	// FlushInterval was already validated, so a parse failure here can only mean an
+	// empty value: fall through to the connector default rather than failing a job
+	// build over a tuning knob.
+	flushInterval, _ := time.ParseDuration(cluster.DorisFlushInterval)
 	return doris.NewSink("doris", &doris.SinkConfig{
-		FEURL:       cluster.DorisFEURL,
-		Database:    cluster.DorisDatabase,
-		Table:       cluster.DorisTable,
-		User:        cluster.DorisUser,
-		Password:    cluster.DorisPassword,
-		Format:      cluster.DorisFormat,
-		Columns:     cluster.DorisColumns,
-		LabelPrefix: "streamlet-" + cluster.ID + "-" + rule.ID,
-		Encode:      encode,
+		FEURL:         cluster.DorisFEURL,
+		Database:      cluster.DorisDatabase,
+		Table:         cluster.DorisTable,
+		User:          cluster.DorisUser,
+		Password:      cluster.DorisPassword,
+		Format:        cluster.DorisFormat,
+		Columns:       cluster.DorisColumns,
+		LabelPrefix:   "streamlet-" + cluster.ID + "-" + rule.ID,
+		Encode:        encode,
+		BatchSize:     cluster.DorisBatchSize,
+		FlushInterval: flushInterval,
+		MaxRetries:    cluster.DorisMaxRetries,
 	})
 }
 

@@ -158,6 +158,7 @@ const indexHTML = `<!doctype html>
               <div class="row"><label>Doris FE URL<input name="dorisFEURL" placeholder="http://127.0.0.1:8030"></label><label>Doris database<input name="dorisDatabase" placeholder="ods"></label></div>
               <div class="row"><label>Doris table<input name="dorisTable" placeholder="metric_result"></label><label>Doris columns<input name="dorisColumns" placeholder="可选"></label></div>
               <div class="row"><label>Doris user<input name="dorisUser"></label><label>Doris password<input name="dorisPassword" type="password" placeholder="留空表示保持不变"></label></div>
+              <div class="row"><label>批量条数<input name="dorisBatchSize" type="number" min="0" placeholder="默认 500"></label><label>空闲刷写间隔<input name="dorisFlushInterval" placeholder="默认 1s"></label><label>失败重试次数<input name="dorisMaxRetries" type="number" min="0" placeholder="默认 0"></label></div>
               <div class="form-actions"><label class="checkline"><input name="enabled" type="checkbox" checked> 启用集群</label><div class="actions"><button type="button" id="btn-reset-cluster">清空</button><button type="button" class="primary" id="btn-save-cluster">保存集群</button></div></div>
             </form>
             <div class="status" id="cluster-status"></div>
@@ -213,6 +214,9 @@ let rules = [];
 let runtimeRows = [];
 function lines(v) { return String(v || '').split(/[\n,]/).map(s => s.trim()).filter(Boolean); }
 function textLines(v) { return (v || []).join('\n'); }
+// number keeps an empty tuning field out of the payload as 0, which the API reads
+// as "use the connector default".
+function number(v) { const n = parseInt(String(v || '').trim(), 10); return Number.isFinite(n) && n > 0 ? n : 0; }
 // The token lives in sessionStorage only: it dies with the tab and never lands in
 // a URL or a cookie, so no cross-site request can silently carry it.
 function authToken() { return sessionStorage.getItem('streamlet-token') || ''; }
@@ -269,13 +273,13 @@ async function runtimeDetail(id) {
 }
 async function saveCluster() {
   const f = $('cluster-form');
-  const body = {id:f.id.value, name:f.name.value, service:f.service.value, kafkaBrokers:lines(f.kafkaBrokers.value), kafkaTopics:lines(f.kafkaTopics.value), kafkaConsumerGroup:f.kafkaConsumerGroup.value, dorisFEURL:f.dorisFEURL.value, dorisDatabase:f.dorisDatabase.value, dorisTable:f.dorisTable.value, dorisUser:f.dorisUser.value, dorisFormat:'json', dorisColumns:f.dorisColumns.value, enabled:f.enabled.checked};
+  const body = {id:f.id.value, name:f.name.value, service:f.service.value, kafkaBrokers:lines(f.kafkaBrokers.value), kafkaTopics:lines(f.kafkaTopics.value), kafkaConsumerGroup:f.kafkaConsumerGroup.value, dorisFEURL:f.dorisFEURL.value, dorisDatabase:f.dorisDatabase.value, dorisTable:f.dorisTable.value, dorisUser:f.dorisUser.value, dorisFormat:'json', dorisColumns:f.dorisColumns.value, dorisBatchSize:number(f.dorisBatchSize.value), dorisFlushInterval:f.dorisFlushInterval.value.trim(), dorisMaxRetries:number(f.dorisMaxRetries.value), enabled:f.enabled.checked};
   // The API never returns the stored password, so only send it when the user
   // actually typed one; an omitted field means "keep the current password".
   if (f.dorisPassword.value) body.dorisPassword = f.dorisPassword.value;
   try { const saved = await api('/api/clusters'+(body.id?'/'+encodeURIComponent(body.id):''), {method:body.id?'PUT':'POST', body:JSON.stringify(body)}); resetClusterForm(); reportSaved('cluster-status','集群已保存', saved); await loadAll(); } catch(e) { setStatus('cluster-status', e.message, 'error'); }
 }
-function editCluster(id) { const c = clusters.find(x => x.id === id); if (!c) return; const f = $('cluster-form'); f.id.value=c.id; f.name.value=c.name||''; f.service.value=c.service||''; f.kafkaBrokers.value=textLines(c.kafkaBrokers); f.kafkaTopics.value=textLines(c.kafkaTopics); f.kafkaConsumerGroup.value=c.kafkaConsumerGroup||''; f.dorisFEURL.value=c.dorisFEURL||''; f.dorisDatabase.value=c.dorisDatabase||''; f.dorisTable.value=c.dorisTable||''; f.dorisUser.value=c.dorisUser||''; f.dorisPassword.value=''; f.dorisPassword.placeholder = c.dorisPasswordSet ? '已设置，留空保持不变' : '未设置'; f.dorisColumns.value=c.dorisColumns||''; f.enabled.checked=!!c.enabled; setStatus('cluster-status','正在编辑 '+c.name,''); window.scrollTo({top: 0, behavior: 'smooth'}); }
+function editCluster(id) { const c = clusters.find(x => x.id === id); if (!c) return; const f = $('cluster-form'); f.id.value=c.id; f.name.value=c.name||''; f.service.value=c.service||''; f.kafkaBrokers.value=textLines(c.kafkaBrokers); f.kafkaTopics.value=textLines(c.kafkaTopics); f.kafkaConsumerGroup.value=c.kafkaConsumerGroup||''; f.dorisFEURL.value=c.dorisFEURL||''; f.dorisDatabase.value=c.dorisDatabase||''; f.dorisTable.value=c.dorisTable||''; f.dorisUser.value=c.dorisUser||''; f.dorisPassword.value=''; f.dorisPassword.placeholder = c.dorisPasswordSet ? '已设置，留空保持不变' : '未设置'; f.dorisColumns.value=c.dorisColumns||''; f.dorisBatchSize.value=c.dorisBatchSize||''; f.dorisFlushInterval.value=c.dorisFlushInterval||''; f.dorisMaxRetries.value=c.dorisMaxRetries||''; f.enabled.checked=!!c.enabled; setStatus('cluster-status','正在编辑 '+c.name,''); window.scrollTo({top: 0, behavior: 'smooth'}); }
 function resetClusterForm() { const f = $('cluster-form'); f.reset(); f.id.value=''; f.service.value='metrics'; f.enabled.checked=true; setStatus('cluster-status','',''); }
 async function deleteCluster(id) { await api('/api/clusters/'+encodeURIComponent(id), {method:'DELETE'}); await loadAll(); }
 async function clusterAction(id, action) { await api('/api/clusters/'+encodeURIComponent(id)+'/'+action, {method:'POST'}); await loadRuntime(); }

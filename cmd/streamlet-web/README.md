@@ -76,11 +76,10 @@ go run ./cmd/streamlet-web \
 
 统一处理链路如下：
 
-1. 使用 `connectors/kafka.NewSource` 消费 Kafka 消息。
-2. 使用应用内 decoder 解析统一指标 envelope。
+1. 使用 `connectors/kafka.NewSource` 消费 Kafka 消息。2. 使用应用内 decoder 解析统一指标 envelope。
 3. 将 `data[]` 展开为单条指标记录。
 4. 每条启用规则生成一条 Streamlet 分支；`aggregate` 模式会继续挂窗口节点，`direct` 模式会跳过窗口节点。
-5. 使用 `connectors/doris.NewSink` 将结果写入 Doris Stream Load。
+5. 使用 `connectors/doris.NewSink` 将结果攒批写入 Doris Stream Load。
 6. 通过 `/api/runtime` 查看集群级总览，通过 `/api/clusters/{id}/runtime` 查看原始 Runtime 快照，通过 `/api/clusters/{id}/runtime/detail` 查看节点级运行详情。
 
 Kafka 数据格式示例：
@@ -98,6 +97,16 @@ Kafka 数据格式示例：
   ]
 }
 ```
+
+## Doris 批量写入
+
+集群配置里的三个字段直接透传给 Doris sink，留空即使用连接器默认值：
+
+- `dorisBatchSize`：攒够多少行发一次 Stream Load，默认 500。
+- `dorisFlushInterval`：Go duration 字符串，数据流静默这么久就把缓存写出去，默认 `1s`。每来一条记录都会重置这个计时器，所以持续有数据时会一直攒批。
+- `dorisMaxRetries`：批次写入失败的额外重试次数，默认 0。重试沿用同一个 label，Doris 按 label 去重。
+
+除此之外，缓存字节数超过 8 MiB、最早那行等待超过 5s，以及集群停止（runtime 调用 `Flush`）时也会触发写入，所以不会出现“最后一个不满的批次丢了”的情况。
 
 ## 规则配置
 

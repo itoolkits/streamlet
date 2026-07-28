@@ -22,13 +22,21 @@ type ClusterConfig struct {
 	DorisUser          string   `json:"dorisUser,omitempty"`
 	// DorisPassword is accepted from clients and persisted, but never served
 	// back: Redacted clears it and reports DorisPasswordSet instead.
-	DorisPassword    string    `json:"dorisPassword,omitempty"`
-	DorisPasswordSet bool      `json:"dorisPasswordSet,omitempty"`
-	DorisFormat      string    `json:"dorisFormat"`
-	DorisColumns     string    `json:"dorisColumns,omitempty"`
-	Enabled          bool      `json:"enabled"`
-	CreatedAt        time.Time `json:"createdAt"`
-	UpdatedAt        time.Time `json:"updatedAt"`
+	DorisPassword    string `json:"dorisPassword,omitempty"`
+	DorisPasswordSet bool   `json:"dorisPasswordSet,omitempty"`
+	DorisFormat      string `json:"dorisFormat"`
+	DorisColumns     string `json:"dorisColumns,omitempty"`
+	// DorisBatchSize, DorisFlushInterval and DorisMaxRetries tune the sink's
+	// batching: rows are held until the count is reached or the stream stays quiet
+	// for the interval. Zero/empty keeps the connector defaults, which is what most
+	// clusters want; the fields exist because the right batch size depends on how
+	// many tablet versions the target table can absorb.
+	DorisBatchSize     int       `json:"dorisBatchSize,omitempty"`
+	DorisFlushInterval string    `json:"dorisFlushInterval,omitempty"`
+	DorisMaxRetries    int       `json:"dorisMaxRetries,omitempty"`
+	Enabled            bool      `json:"enabled"`
+	CreatedAt          time.Time `json:"createdAt"`
+	UpdatedAt          time.Time `json:"updatedAt"`
 }
 
 // Redacted returns a copy safe to serve over the API. The stored password stays
@@ -180,6 +188,13 @@ func (c *ClusterConfig) Normalize(now time.Time) {
 	c.DorisUser = strings.TrimSpace(c.DorisUser)
 	c.DorisFormat = strings.TrimSpace(c.DorisFormat)
 	c.DorisColumns = strings.TrimSpace(c.DorisColumns)
+	c.DorisFlushInterval = strings.TrimSpace(c.DorisFlushInterval)
+	if c.DorisBatchSize < 0 {
+		c.DorisBatchSize = 0
+	}
+	if c.DorisMaxRetries < 0 {
+		c.DorisMaxRetries = 0
+	}
 	// DorisPasswordSet is derived on the way out; never trust or persist it.
 	c.DorisPasswordSet = false
 	if c.Service == "" {
@@ -209,6 +224,12 @@ func (c ClusterConfig) Validate() error {
 	}
 	if strings.TrimSpace(c.DorisFEURL) == "" || strings.TrimSpace(c.DorisDatabase) == "" || strings.TrimSpace(c.DorisTable) == "" {
 		return invalidf("doris fe url, database and table are required")
+	}
+	if c.DorisFlushInterval != "" {
+		interval, err := time.ParseDuration(c.DorisFlushInterval)
+		if err != nil || interval <= 0 {
+			return invalidf("invalid dorisFlushInterval %q", c.DorisFlushInterval)
+		}
 	}
 	return nil
 }

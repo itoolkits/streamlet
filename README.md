@@ -679,6 +679,19 @@ doris.ToDoris(stream, "doris-out", &doris.SinkConfig{
 
 如果当前流已经是 `Stream[streamlet.Record]`，也可以使用 `doris.ToDorisRecords`。
 
+Doris sink 默认攒批写入：每条记录一次 Stream Load 会让 Doris 为每行生成一个 tablet
+version，很快就会撞上 `-235 too many versions`，所以 sink 把编码后的行缓存起来，满足下面
+任一条件才发一次请求：
+
+- 行数达到 `BatchSize`（默认 500）；
+- 缓存字节数达到 `BatchBytes`（默认 8 MiB）；
+- 数据流静默超过 `FlushInterval`（默认 1s，每来一条记录就重置）；
+- 最早那行等待超过 `MaxBatchDelay`（默认 5s，用于持续小流量的场景）；
+- 管线停止时 runtime 调用 `Flush`，把最后一个不满的批次写出去。
+
+`MaxRetries` / `RetryBackoff` 控制批次级重试。重试沿用同一个 label，Doris 按 label 去重，
+所以“上一次其实写成功了但响应丢了”不会变成重复写入；返回 `label already exists` 时按成功处理。
+
 ## 当前边界
 
 当前版本已经具备分布式 key routing 和 RPC 投递骨架，但仍有几个可继续增强的方向：
