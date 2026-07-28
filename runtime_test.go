@@ -75,6 +75,48 @@ func TestRuntimeMovesRecordsAndWatermarks(t *testing.T) {
 	}
 }
 
+func TestRuntimeWatermarkFlushesWindowProcessors(t *testing.T) {
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		if err := emit(DataAt("a", 1, time.Unix(1, 0))); err != nil {
+			return err
+		}
+		return emit(Watermark(time.Unix(61, 0)))
+	})
+	window := NewTumblingWindow("sum", time.Minute, 0, func(ctx context.Context, state WindowState) (Record, error) {
+		sum := 0
+		for _, record := range state.Records {
+			sum += record.Value.(int)
+		}
+		return DataAt(state.Key, sum, state.End), nil
+	})
+	var mu sync.Mutex
+	var output []Record
+	sink := NewSink("collect", func(ctx context.Context, record Record) error {
+		mu.Lock()
+		defer mu.Unlock()
+		output = append(output, record.Clone())
+		return nil
+	})
+	job := NewJob("window-watermark").
+		AddSource("input", source).
+		AddProcessor("sum", window).
+		AddSink("collect", sink).
+		Connect("input", "sum").
+		Connect("sum", "collect")
+	if err := NewRuntime(job).Run(context.Background()); err != nil {
+		t.Fatalf("run window pipeline: %v", err)
+	}
+	found := false
+	for _, record := range output {
+		if value, ok := record.Value.(int); ok && value == 1 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("window aggregate not emitted: %+v", output)
+	}
+}
+
 func TestRuntimeCheckpointOnBarrier(t *testing.T) {
 	store := state.NewMemoryStore()
 	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
