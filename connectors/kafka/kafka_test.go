@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ type fakeKafkaClient struct {
 	marked     int
 	commits    int
 	flushes    int
+	mu         sync.Mutex
 	produced   []*kgo.Record
 	closed     bool
 }
@@ -46,13 +48,21 @@ func (f *fakeKafkaClient) Flush(ctx context.Context) error {
 	return f.flushErr
 }
 
-func (f *fakeKafkaClient) ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults {
-	f.produced = append(f.produced, rs...)
-	results := make(kgo.ProduceResults, len(rs))
-	for i, record := range rs {
-		results[i] = kgo.ProduceResult{Record: record, Err: f.produceErr}
+// Produce mirrors franz-go: the record is buffered and the promise is what
+// reports the outcome, so the fake calls it inline with the scripted error.
+func (f *fakeKafkaClient) Produce(ctx context.Context, r *kgo.Record, promise func(*kgo.Record, error)) {
+	f.mu.Lock()
+	f.produced = append(f.produced, r)
+	f.mu.Unlock()
+	if promise != nil {
+		promise(r, f.produceErr)
 	}
-	return results
+}
+
+func (f *fakeKafkaClient) producedRecords() []*kgo.Record {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*kgo.Record(nil), f.produced...)
 }
 
 func (f *fakeKafkaClient) Close() {
@@ -192,11 +202,90 @@ func TestSinkFlushAndCloseAreLifecycleHooks(t *testing.T) {
 	if err := sink.Close(context.Background()); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	if client.flushes != 1 {
-		t.Fatalf("flushes = %d, want 1", client.flushes)
+	if client.flushes != 2 {
+		t.Fatalf("flushes = %d, want 2 (Flush plus Close's own drain)", client.flushes)
 	}
 	if !client.closed {
 		t.Fatal("client not closed")
+	}
+}
+
+// TestSinkCloseFlushesBufferedProduces covers the async path's failure mode: a
+// caller that skips Flush must not lose the records still sitting in franz-go's
+// buffers, so Close drains before it closes.
+func TestSinkCloseFlushesBufferedProduces(t *testing.T) {
+	client := &fakeKafkaClient{}
+	old := newClient
+	newClient = func(opts ...kgo.Opt) (kafkaClient, error) { return client, nil }
+	defer func() { newClient = old }()
+
+	sink := NewSink("kafka", &SinkConfig{Brokers: []string{"127.0.0.1:9092"}, Topic: "events"})
+	if err := sink.Consume(context.Background(), streamlet.Data("k", "v")); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	if err := sink.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if client.flushes != 1 {
+		t.Fatalf("flushes = %d, want Close to drain once", client.flushes)
+	}
+}
+
+// TestSinkSurfacesAsyncProduceError pins the contract that replaced ProduceSync:
+// Consume returns before the broker answers, so the promise's error has to come
+// out of a later call rather than being swallowed.
+func TestSinkSurfacesAsyncProduceError(t *testing.T) {
+	boom := errors.New("broker rejected the batch")
+	client := &fakeKafkaClient{produceErr: boom}
+	old := newClient
+	newClient = func(opts ...kgo.Opt) (kafkaClient, error) { return client, nil }
+	defer func() { newClient = old }()
+
+	sink := NewSink("kafka", &SinkConfig{Brokers: []string{"127.0.0.1:9092"}, Topic: "events"})
+	// The record that fails is already gone by the time the promise fires, so this
+	// call itself succeeds.
+	if err := sink.Consume(context.Background(), streamlet.Data("k", "v")); err != nil {
+		t.Fatalf("first consume: %v", err)
+	}
+	if err := sink.Consume(context.Background(), streamlet.Data("k", "v")); !errors.Is(err, boom) {
+		t.Fatalf("second consume = %v, want %v", err, boom)
+	}
+	// Taking the error clears it, so the next call starts clean and the failure is
+	// reported once rather than pinning the sink forever.
+	if err := sink.Consume(context.Background(), streamlet.Data("k", "v")); err != nil {
+		t.Fatalf("third consume = %v, want the error to have been consumed once", err)
+	}
+
+	client.produceErr = nil
+	if err := sink.Consume(context.Background(), streamlet.Data("k", "v")); err == nil {
+		t.Fatal("consume swallowed the error queued by the previous produce")
+	}
+	if err := sink.Flush(context.Background()); err != nil {
+		t.Fatalf("flush after a healthy produce: %v", err)
+	}
+}
+
+// TestSinkFlushReportsProduceError checks the other exit: a pipeline that only
+// ever calls Flush at shutdown still learns the produce failed.
+func TestSinkFlushReportsProduceError(t *testing.T) {
+	boom := errors.New("broker gone")
+	client := &fakeKafkaClient{produceErr: boom}
+	old := newClient
+	newClient = func(opts ...kgo.Opt) (kafkaClient, error) { return client, nil }
+	defer func() { newClient = old }()
+
+	sink := NewSink("kafka", &SinkConfig{Brokers: []string{"127.0.0.1:9092"}, Topic: "events"})
+	if err := sink.Consume(context.Background(), streamlet.Data("k", "v")); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	if err := sink.Flush(context.Background()); !errors.Is(err, boom) {
+		t.Fatalf("flush = %v, want %v", err, boom)
+	}
+	if err := sink.Consume(context.Background(), streamlet.Data("k", "v")); err != nil {
+		t.Fatalf("consume after Flush reported the error: %v", err)
+	}
+	if err := sink.Close(context.Background()); !errors.Is(err, boom) {
+		t.Fatalf("close = %v, want %v", err, boom)
 	}
 }
 
@@ -220,10 +309,11 @@ func TestSinkProducesRecord(t *testing.T) {
 	if err := sink.Consume(context.Background(), streamlet.Data("k", map[string]any{"n": 1})); err != nil {
 		t.Fatalf("consume: %v", err)
 	}
-	if len(client.produced) != 1 {
-		t.Fatalf("produced = %d", len(client.produced))
+	produced := client.producedRecords()
+	if len(produced) != 1 {
+		t.Fatalf("produced = %d", len(produced))
 	}
-	if got := client.produced[0].Topic; got != "events" {
+	if got := produced[0].Topic; got != "events" {
 		t.Fatalf("topic = %q", got)
 	}
 }

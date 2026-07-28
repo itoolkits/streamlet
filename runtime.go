@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -69,6 +69,9 @@ type Runtime struct {
 	processors  map[string]Processor
 	sinks       map[string]Sink
 
+	// distMetrics only holds what cannot be pre-resolved: the from/to/service of an
+	// inbound envelope are chosen by the peer, so Accept's keys are not known when
+	// the graph is built. Outbound routing counts live on the dispatcher instead.
 	distMu      sync.Mutex
 	distMetrics map[distributedMetricKey]uint64
 }
@@ -106,6 +109,59 @@ type distributedMetricKey struct {
 	result  string
 }
 
+// routeResult is one outcome of routing a record down a distributed edge. The set
+// of outcomes is fixed and every edge is known when the graph is built, so the
+// counter for a (target, control, result) triple can be resolved once at build
+// time. The hot path is then a single atomic add instead of a process-wide mutex
+// plus a six-string map key hashed on every record.
+type routeResult int
+
+const (
+	routeLocalError routeResult = iota
+	routeLocal
+	routeRouteError
+	routeFallbackError
+	routeFallbackLocal
+	routeLocalOwnerError
+	routeLocalOwner
+	routeRemoteError
+	routeRemote
+	routeResultCount
+)
+
+// routeResultLabels[control][result] is the string the snapshot reports. Row 1 is
+// row 0 with the "control_" prefix the old call sites concatenated per record.
+var routeResultLabels = buildRouteResultLabels()
+
+func buildRouteResultLabels() [2][routeResultCount]string {
+	labels := [2][routeResultCount]string{0: {
+		routeLocalError:      "local_error",
+		routeLocal:           "local",
+		routeRouteError:      "route_error",
+		routeFallbackError:   "fallback_error",
+		routeFallbackLocal:   "fallback_local",
+		routeLocalOwnerError: "local_owner_error",
+		routeLocalOwner:      "local_owner",
+		routeRemoteError:     "remote_error",
+		routeRemote:          "remote",
+	}}
+	for i, name := range labels[0] {
+		labels[1][i] = "control_" + name
+	}
+	return labels
+}
+
+// routeCounters are the counts of one distributed edge, split by whether the
+// record was a control record.
+type routeCounters [2][routeResultCount]atomic.Uint64
+
+func controlIndex(control bool) int {
+	if control {
+		return 1
+	}
+	return 0
+}
+
 type nodeRuntime struct {
 	node          Node
 	state         atomic.Int32
@@ -125,7 +181,10 @@ type dispatcher struct {
 	hashKey string
 	service string
 	targets []string
-	next    atomic.Uint64
+	// routes[i] counts the routing outcomes of targets[i]. Allocated once in
+	// build(), never resized afterwards, so the send path needs no lock to reach it.
+	routes []*routeCounters
+	next   atomic.Uint64
 }
 
 func NewRuntime(job *Job, opts ...RuntimeOption) *Runtime {
@@ -198,7 +257,10 @@ func (h *Handle) Snapshot() RuntimeSnapshot {
 	return h.runtime.Snapshot()
 }
 
-func (r *Runtime) recordDistributedMetric(from, to, service, action, result string) {
+// recordAcceptMetric counts an inbound envelope. This one keeps the map: the
+// labels come off the wire, so there is no build-time set to pre-resolve, and an
+// RPC round trip already dwarfs a mutex.
+func (r *Runtime) recordAcceptMetric(from, to, service, result string) {
 	if r == nil || r.job == nil {
 		return
 	}
@@ -207,18 +269,40 @@ func (r *Runtime) recordDistributedMetric(from, to, service, action, result stri
 	if r.distMetrics == nil {
 		r.distMetrics = make(map[distributedMetricKey]uint64)
 	}
-	r.distMetrics[distributedMetricKey{job: r.job.Name, from: from, to: to, service: service, action: action, result: result}]++
+	r.distMetrics[distributedMetricKey{job: r.job.Name, from: from, to: to, service: service, action: "accept", result: result}]++
 }
 
+// distributedSnapshot must be called with r.mu held for reading: it walks the
+// dispatchers built by build().
 func (r *Runtime) distributedSnapshot() []DistributedMetricSnapshot {
 	if r == nil {
 		return nil
 	}
-	r.distMu.Lock()
-	defer r.distMu.Unlock()
+	job := ""
+	if r.job != nil {
+		job = r.job.Name
+	}
 	out := make([]DistributedMetricSnapshot, 0, len(r.distMetrics))
+	r.distMu.Lock()
 	for key, count := range r.distMetrics {
 		out = append(out, DistributedMetricSnapshot{Job: key.job, From: key.from, To: key.to, Service: key.service, Action: key.action, Result: key.result, Count: count})
+	}
+	r.distMu.Unlock()
+	for from, d := range r.dispatchers {
+		for i, counters := range d.routes {
+			for control := range counters {
+				for result := range counters[control] {
+					count := counters[control][result].Load()
+					if count == 0 {
+						continue
+					}
+					out = append(out, DistributedMetricSnapshot{
+						Job: job, From: from, To: d.targets[i], Service: d.service,
+						Action: "route", Result: routeResultLabels[control][result], Count: count,
+					})
+				}
+			}
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Action != out[j].Action {
@@ -240,25 +324,25 @@ func (r *Runtime) distributedSnapshot() []DistributedMetricSnapshot {
 
 func (r *Runtime) Accept(ctx context.Context, envelope RecordEnvelope) error {
 	if envelope.Job != "" && r.job != nil && envelope.Job != r.job.Name {
-		r.recordDistributedMetric(envelope.From, envelope.To, envelope.Service, "accept", "error")
+		r.recordAcceptMetric(envelope.From, envelope.To, envelope.Service, "error")
 		return fmt.Errorf("streamlet: envelope job %q does not match runtime job %q", envelope.Job, r.job.Name)
 	}
 	if envelope.To == "" {
-		r.recordDistributedMetric(envelope.From, envelope.To, envelope.Service, "accept", "error")
+		r.recordAcceptMetric(envelope.From, envelope.To, envelope.Service, "error")
 		return errors.New("streamlet: envelope target is required")
 	}
 	r.mu.RLock()
 	started := r.started
 	r.mu.RUnlock()
 	if !started {
-		r.recordDistributedMetric(envelope.From, envelope.To, envelope.Service, "accept", "error")
+		r.recordAcceptMetric(envelope.From, envelope.To, envelope.Service, "error")
 		return errors.New("streamlet: runtime is not running")
 	}
 	if err := r.send(ctx, envelope.From, envelope.To, envelope.Record); err != nil {
-		r.recordDistributedMetric(envelope.From, envelope.To, envelope.Service, "accept", "error")
+		r.recordAcceptMetric(envelope.From, envelope.To, envelope.Service, "error")
 		return err
 	}
-	r.recordDistributedMetric(envelope.From, envelope.To, envelope.Service, "accept", "success")
+	r.recordAcceptMetric(envelope.From, envelope.To, envelope.Service, "success")
 	return nil
 }
 
@@ -454,6 +538,7 @@ func (r *Runtime) build() error {
 			dispatchers[edge.From] = d
 		}
 		d.targets = append(d.targets, edge.To)
+		d.routes = append(d.routes, &routeCounters{})
 	}
 	r.nodes = nodes
 	r.dispatchers = dispatchers
@@ -641,7 +726,7 @@ func (r *Runtime) emit(ctx context.Context, from string, record Record) error {
 			key = record.Key
 		}
 		if key == "" {
-			key = fmt.Sprintf("%v", record.Value)
+			key = valueKey(record.Value)
 		}
 		idx := hashString(key) % uint64(len(d.targets))
 		return r.send(ctx, from, d.targets[int(idx)], record)
@@ -666,8 +751,8 @@ func (r *Runtime) emit(ctx context.Context, from string, record Record) error {
 
 func (r *Runtime) sendDistributed(ctx context.Context, from string, d *dispatcher, record Record) error {
 	if record.IsControl() {
-		for _, target := range d.targets {
-			if err := r.routeDistributedTarget(ctx, from, d, target, record.Clone(), "control_"); err != nil {
+		for i, target := range d.targets {
+			if err := r.routeDistributedTarget(ctx, from, d, i, target, record.Clone(), true); err != nil {
 				return err
 			}
 		}
@@ -678,20 +763,23 @@ func (r *Runtime) sendDistributed(ctx context.Context, from string, d *dispatche
 		key = record.Key
 	}
 	if key == "" {
-		key = fmt.Sprintf("%v", record.Value)
+		key = valueKey(record.Value)
 	}
-	idx := hashString(key) % uint64(len(d.targets))
-	target := d.targets[int(idx)]
-	return r.routeDistributedTarget(ctx, from, d, target, record, "")
+	idx := int(hashString(key) % uint64(len(d.targets)))
+	return r.routeDistributedTarget(ctx, from, d, idx, d.targets[idx], record, false)
 }
 
-func (r *Runtime) routeDistributedTarget(ctx context.Context, from string, d *dispatcher, target string, record Record, metricPrefix string) error {
+// routeDistributedTarget sends one record to one target and counts the outcome.
+// The counter is reached through the dispatcher's pre-resolved table, so the hot
+// path neither locks nor builds a map key.
+func (r *Runtime) routeDistributedTarget(ctx context.Context, from string, d *dispatcher, idx int, target string, record Record, control bool) error {
+	count := d.count(idx, control)
 	if r.router == nil {
 		if err := r.send(ctx, from, target, record); err != nil {
-			r.recordDistributedMetric(from, target, d.service, "route", metricPrefix+"local_error")
+			count(routeLocalError)
 			return err
 		}
-		r.recordDistributedMetric(from, target, d.service, "route", metricPrefix+"local")
+		count(routeLocal)
 		return nil
 	}
 	instance, ok, err := r.router.Route(ctx, DistributedRouteRequest{
@@ -703,31 +791,42 @@ func (r *Runtime) routeDistributedTarget(ctx context.Context, from string, d *di
 		Record:  record,
 	})
 	if err != nil {
-		r.recordDistributedMetric(from, target, d.service, "route", metricPrefix+"route_error")
+		count(routeRouteError)
 		return err
 	}
 	if !ok {
 		if err := r.send(ctx, from, target, record); err != nil {
-			r.recordDistributedMetric(from, target, d.service, "route", metricPrefix+"fallback_error")
+			count(routeFallbackError)
 			return err
 		}
-		r.recordDistributedMetric(from, target, d.service, "route", metricPrefix+"fallback_local")
+		count(routeFallbackLocal)
 		return nil
 	}
 	if r.router.IsLocal(instance) {
 		if err := r.send(ctx, from, target, record); err != nil {
-			r.recordDistributedMetric(from, target, d.service, "route", metricPrefix+"local_owner_error")
+			count(routeLocalOwnerError)
 			return err
 		}
-		r.recordDistributedMetric(from, target, d.service, "route", metricPrefix+"local_owner")
+		count(routeLocalOwner)
 		return nil
 	}
 	if err := r.router.Send(ctx, instance, RecordEnvelope{Job: r.job.Name, From: from, To: target, Service: d.service, Record: record.Clone()}); err != nil {
-		r.recordDistributedMetric(from, target, d.service, "route", metricPrefix+"remote_error")
+		count(routeRemoteError)
 		return err
 	}
-	r.recordDistributedMetric(from, target, d.service, "route", metricPrefix+"remote")
+	count(routeRemote)
 	return nil
+}
+
+// count returns the increment for one target of this dispatcher. A dispatcher
+// built before routes existed (or a hand-built one in a test) counts nothing
+// rather than panicking on a short slice.
+func (d *dispatcher) count(idx int, control bool) func(routeResult) {
+	if idx < 0 || idx >= len(d.routes) {
+		return func(routeResult) {}
+	}
+	counters := &d.routes[idx][controlIndex(control)]
+	return func(result routeResult) { counters[result].Add(1) }
 }
 
 func (r *Runtime) send(ctx context.Context, _ string, to string, record Record) error {
@@ -879,10 +978,50 @@ func dispatchKey(record Record, field string) string {
 	return record.Key
 }
 
+// hashString is FNV-1a spelled out. hash/fnv hands back a hash.Hash64 behind an
+// interface and takes a []byte, so hashing a string through it allocates twice —
+// once for the copy, once for the escaping hasher — on a path that runs for every
+// record on every hash edge.
 func hashString(value string) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(value))
-	return h.Sum64()
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	hash := uint64(offset64)
+	for i := range len(value) {
+		hash ^= uint64(value[i])
+		hash *= prime64
+	}
+	return hash
+}
+
+// valueKey is the last resort for a record with no key and no hash field: hash
+// something derived from the value so equal values still route together. The
+// common scalar types are formatted without reflection; anything else falls back
+// to fmt, which at least keeps the old behaviour for exotic values.
+func valueKey(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return "<nil>"
+	case string:
+		return v
+	case []byte:
+		return string(v)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case int32:
+		return strconv.FormatInt(int64(v), 10)
+	case uint64:
+		return strconv.FormatUint(v, 10)
+	case bool:
+		return strconv.FormatBool(v)
+	case float64:
+		return strconv.FormatFloat(v, 'g', -1, 64)
+	default:
+		return fmt.Sprintf("%v", v)
+	}
 }
 
 const stateFailed = 3

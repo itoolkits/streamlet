@@ -52,8 +52,13 @@ func (c *Coordinator) Register(ctx context.Context, instance cluster.ServiceInst
 
 func (c *Coordinator) Heartbeat(ctx context.Context, id string) error {
 	data, ok, err := c.Client.Get(ctx, c.instanceKey(id))
-	if err != nil || !ok {
+	if err != nil {
 		return err
+	}
+	if !ok {
+		// The TTL already collected this entry. Saying nil here would tell the
+		// caller its registration is alive when nothing in redis points at it.
+		return cluster.ErrNotRegistered
 	}
 	instance, err := cluster.UnmarshalInstance(data)
 	if err != nil {
@@ -63,6 +68,16 @@ func (c *Coordinator) Heartbeat(ctx context.Context, id string) error {
 	return c.Register(ctx, instance)
 }
 
+// HeartbeatInstance renews without the read: the caller already has the instance,
+// and re-registering is what refreshes both the key TTL and the service set.
+func (c *Coordinator) HeartbeatInstance(ctx context.Context, instance cluster.ServiceInstance) error {
+	instance.UpdatedAt = time.Now()
+	return c.Register(ctx, instance)
+}
+
+// RegistrationTTL reports the key lifetime registrations get.
+func (c *Coordinator) RegistrationTTL() time.Duration { return c.TTL }
+
 func (c *Coordinator) Unregister(ctx context.Context, id string) error {
 	data, ok, err := c.Client.Get(ctx, c.instanceKey(id))
 	if err != nil {
@@ -70,11 +85,10 @@ func (c *Coordinator) Unregister(ctx context.Context, id string) error {
 	}
 	if ok {
 		instance, err := cluster.UnmarshalInstance(data)
-		if err != nil {
-			return err
-		}
-		if err := c.Client.SRem(ctx, c.serviceKey(instance.Service), id); err != nil {
-			return err
+		if err == nil {
+			if err := c.Client.SRem(ctx, c.serviceKey(instance.Service), id); err != nil {
+				return err
+			}
 		}
 	}
 	return c.Client.Delete(ctx, c.instanceKey(id))
@@ -97,11 +111,13 @@ func (c *Coordinator) Instances(ctx context.Context, service string) ([]cluster.
 		}
 		instance, err := cluster.UnmarshalInstance(data)
 		if err != nil {
-			return nil, err
+			// Skip the unreadable record instead of failing the lookup for every
+			// healthy instance behind it.
+			continue
 		}
 		instances = append(instances, instance)
 	}
-	return instances, nil
+	return cluster.FilterExpired(instances, c.TTL, time.Now()), nil
 }
 
 func (c *Coordinator) instanceKey(id string) string {

@@ -3,7 +3,10 @@ package streamlet
 import (
 	"context"
 	"errors"
+	"fmt"
+	"hash/fnv"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -335,6 +338,140 @@ func assertDistributedMetric(t *testing.T, snapshot RuntimeSnapshot, action, res
 	t.Fatalf("distributed metric action=%q result=%q count=%d not found in %#v", action, result, count, snapshot.Distributed)
 }
 
+// TestDistributedSnapshotMergesRouteAndAcceptCounters pins the split introduced
+// when the route counters moved onto the dispatcher: routing is counted by
+// pre-resolved atomics, Accept still by the map, and one snapshot must report
+// both, labelled and sorted the same way as before.
+func TestDistributedSnapshotMergesRouteAndAcceptCounters(t *testing.T) {
+	router := &fakeDistributedRouter{instance: cluster.ServiceInstance{ID: "remote", RPCAddr: "127.0.0.1:9000"}, localID: "local"}
+	// The source stays alive until the Accept calls are done, otherwise teardown
+	// could close the sink's inbox first and turn the accepted record into an error.
+	release := make(chan struct{})
+	source := NewSource("source", func(ctx context.Context, emit func(Record) error) error {
+		for range 3 {
+			if err := emit(Data("user-1", 1)); err != nil {
+				return err
+			}
+		}
+		<-release
+		return nil
+	})
+	job := NewJob("merged").
+		AddSource("source", source).
+		AddSink("sink", NewDiscardSink("sink")).
+		Connect("source", "sink", WithEdgeMode(EdgeDistributedHash), WithHashKey("key"), WithService("agg"))
+
+	runtime := NewRuntime(job, WithDistributedRouter(router))
+	handle, err := runtime.Start(context.Background())
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if err := runtime.Accept(context.Background(), RecordEnvelope{Job: "merged", From: "peer", To: "sink", Service: "agg", Record: Data("user-2", 2)}); err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	if err := runtime.Accept(context.Background(), RecordEnvelope{Job: "merged", From: "peer", To: "missing", Service: "agg", Record: Data("user-2", 2)}); err == nil {
+		t.Fatal("accept to an unknown node = nil error, want a rejection")
+	}
+	close(release)
+	if err := handle.Wait(); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+
+	snapshot := runtime.Snapshot()
+	assertDistributedMetric(t, snapshot, "route", "remote", 3)
+	assertDistributedMetric(t, snapshot, "accept", "success", 1)
+	assertDistributedMetric(t, snapshot, "accept", "error", 1)
+	for _, metric := range snapshot.Distributed {
+		if metric.Job != "merged" {
+			t.Fatalf("metric %#v carries the wrong job name", metric)
+		}
+		if metric.Action == "route" && (metric.From != "source" || metric.To != "sink" || metric.Service != "agg") {
+			t.Fatalf("route metric %#v lost its edge labels", metric)
+		}
+	}
+	if !sort.SliceIsSorted(snapshot.Distributed, func(i, j int) bool {
+		a, b := snapshot.Distributed[i], snapshot.Distributed[j]
+		if a.Action != b.Action {
+			return a.Action < b.Action
+		}
+		if a.From != b.From {
+			return a.From < b.From
+		}
+		if a.To != b.To {
+			return a.To < b.To
+		}
+		if a.Service != b.Service {
+			return a.Service < b.Service
+		}
+		return a.Result < b.Result
+	}) {
+		t.Fatalf("snapshot is not sorted: %#v", snapshot.Distributed)
+	}
+}
+
+// TestRouteCountersAreLockFreeAndPerTarget checks that concurrent routing over a
+// broadcast-shaped distributed edge lands on the right per-target counter. Under
+// -race this also covers the counters being written without the old mutex.
+func TestRouteCountersAreLockFreeAndPerTarget(t *testing.T) {
+	source := NewSource("source", func(ctx context.Context, emit func(Record) error) error { return nil })
+	job := NewJob("counters").
+		AddSource("source", source).
+		AddSink("left", NewDiscardSink("left")).
+		AddSink("right", NewDiscardSink("right")).
+		Connect("source", "left", WithEdgeMode(EdgeDistributedHash), WithHashKey("key"), WithService("agg")).
+		Connect("source", "right", WithEdgeMode(EdgeDistributedHash), WithHashKey("key"), WithService("agg"))
+
+	runtime := NewRuntime(job)
+	handle, err := runtime.Start(context.Background())
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	d := runtime.dispatchers["source"]
+	if len(d.routes) != len(d.targets) {
+		t.Fatalf("dispatcher holds %d counter sets for %d targets", len(d.routes), len(d.targets))
+	}
+	var wg sync.WaitGroup
+	for i := range d.targets {
+		for range 50 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				d.count(i, false)(routeRemote)
+			}()
+		}
+	}
+	wg.Wait()
+	if err := handle.Wait(); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	for i, target := range d.targets {
+		if got := d.routes[i][0][routeRemote].Load(); got != 50 {
+			t.Fatalf("target %q counted %d records, want 50", target, got)
+		}
+	}
+	// An index outside the table must be a no-op, not a panic: a dispatcher built
+	// by hand in a test has no counters at all.
+	(&dispatcher{}).count(0, true)(routeRemote)
+}
+
+// TestRouteResultLabelsCoverEveryOutcome guards the label table against a new
+// routeResult constant being added without a name, which would report an empty
+// Result string in the snapshot.
+func TestRouteResultLabelsCoverEveryOutcome(t *testing.T) {
+	for result := routeResult(0); result < routeResultCount; result++ {
+		plain := routeResultLabels[0][result]
+		if plain == "" {
+			t.Fatalf("route result %d has no label", result)
+		}
+		if want := "control_" + plain; routeResultLabels[1][result] != want {
+			t.Fatalf("control label for %d = %q, want %q", result, routeResultLabels[1][result], want)
+		}
+	}
+	if controlIndex(true) != 1 || controlIndex(false) != 0 {
+		t.Fatal("controlIndex must map false to row 0 and true to row 1")
+	}
+}
+
 // TestRuntimeGracefulCancellationIsNotAFailure covers the case where the caller
 // cancels the parent context: Wait must return nil and no node may be marked
 // failed.
@@ -408,5 +545,54 @@ func TestRuntimeRealFailureStillSurfaces(t *testing.T) {
 	}
 	if !failed {
 		t.Fatalf("sink node not marked failed: %#v", snapshot.Job.Nodes)
+	}
+}
+
+// TestHashStringMatchesFNV1a keeps the hand-rolled hash byte-compatible with
+// hash/fnv: it decides which local target a hash edge picks, so drifting from the
+// old value would silently repartition a running job on upgrade.
+func TestHashStringMatchesFNV1a(t *testing.T) {
+	for _, value := range []string{"", "a", "user-1", "a much longer key with spaces", "中文 key"} {
+		h := fnv.New64a()
+		_, _ = h.Write([]byte(value))
+		if got := hashString(value); got != h.Sum64() {
+			t.Fatalf("hashString(%q) = %d, want %d", value, got, h.Sum64())
+		}
+	}
+}
+
+func TestValueKeyFormatsScalarsWithoutReflection(t *testing.T) {
+	for _, tc := range []struct {
+		value any
+		want  string
+	}{
+		{nil, "<nil>"},
+		{"raw", "raw"},
+		{[]byte("bytes"), "bytes"},
+		{7, "7"},
+		{int64(-9), "-9"},
+		{int32(3), "3"},
+		{uint64(18446744073709551615), "18446744073709551615"},
+		{true, "true"},
+		{2.5, "2.5"},
+		{struct{ A int }{1}, "{1}"},
+	} {
+		if got := valueKey(tc.value); got != tc.want {
+			t.Fatalf("valueKey(%#v) = %q, want %q", tc.value, got, tc.want)
+		}
+	}
+	// The scalar cases must agree with what fmt used to produce, or a keyless
+	// record changes target across an upgrade.
+	for _, value := range []any{7, int64(-9), int32(3), true, 2.5, "raw"} {
+		if got, want := valueKey(value), fmt.Sprintf("%v", value); got != want {
+			t.Fatalf("valueKey(%#v) = %q, want fmt's %q", value, got, want)
+		}
+	}
+}
+
+func BenchmarkValueKeyInt(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = hashString(valueKey(1234567))
 	}
 }

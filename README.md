@@ -248,6 +248,25 @@ count := streamlet.CountWindow("count", time.Minute, time.Minute, 0)
 sum := streamlet.SumIntWindow("sum", time.Minute, time.Minute, 0)
 ```
 
+### 窗口数量上限
+
+窗口只有 watermark 才会关闭。如果上游从来不发 watermark（比如没有配置 event-time
+提取的 Kafka source，或者中途静默的 socket），打开的窗口就会一直堆积到进程被 OOM。所有窗口
+算子默认最多保留 `streamlet.DefaultWindowMaxBuckets`（100000）个窗口，超过之后会提前触发最老
+的一批，宁可丢完整性也不丢进程：
+
+```go
+window := streamlet.NewTumblingWindow("count-10s", 10*time.Second, 0, agg,
+    streamlet.WithMaxWindowBuckets(10000))
+```
+
+传 0 或负数表示不限制，只有在确定 watermark 一定会到的场景下才应该这么配。
+`processor.(*streamlet.WindowProcessor).EvictedWindows()` 返回被提前触发的窗口数，不为 0 说明
+输入缺少 watermark，或者上限相对 key 基数太低了。
+
+另外，同一条记录落进多个滑动窗口时只会 clone 一次，各个窗口共享这份记录。聚合函数应该只读
+`state.Records`，不要原地改写里面的内容。
+
 ## Edge 路由模式
 
 连接节点时可以指定 EdgeMode：
@@ -309,6 +328,35 @@ runtime := streamlet.NewRuntime(job, streamlet.WithDistributedRouter(router))
 
 `localID` 必须和当前实例注册到 coordinator 的 `ServiceInstance.ID` 一致。这样 router 才能判断某个 key 应该本地处理还是远程发送。
 
+路由能力拆成两个接口，避免"配了分布式路由但发不出去"这种只能在运行时发现的问题：
+
+```go
+type Locator interface { // 谁负责这个 key、是不是本机
+    Route(ctx context.Context, req DistributedRouteRequest) (cluster.ServiceInstance, bool, error)
+    IsLocal(instance cluster.ServiceInstance) bool
+}
+
+type Transport interface { // 怎么把记录送过去
+    Send(ctx context.Context, instance cluster.ServiceInstance, envelope RecordEnvelope) error
+}
+```
+
+`*cluster.ClusterRouter`（即 `streamlet.NewClusterRouter` 的返回值）只是 `Locator`，单独传给
+`WithDistributedRouter` 是编译错误。自定义 transport 用
+`streamlet.NewDistributedRouter(locator, transport)` 组合；`rpc.NewRouter` 已经把两者装在一起了。
+
+### 实例列表缓存
+
+`Route` 是每条记录调用一次的，直连后端意味着每条记录一次 etcd quorum Range / MySQL SELECT /
+1+N 次 redis 往返。`NewClusterRouter` 会自动把 coordinator 包一层 250ms 的读缓存
+（`Register`/`Unregister` 会立刻失效缓存，所以自己的注册不会等一个 TTL 才可见；后端临时故障时
+继续用上一次的结果，避免一次抖动打断整个集群的路由）。想自己定 TTL 就先包好再传进去：
+
+```go
+cached := cluster.NewCachingCoordinator(coordinator, 500*time.Millisecond)
+router := rpc.NewRouter(cached, partitioner, "worker-a")
+```
+
 ## Coordinator 后端
 
 所有协调后端都实现同一个接口：
@@ -322,6 +370,33 @@ type Coordinator interface {
 }
 ```
 
+### 注册与心跳
+
+所有后端的注册都有生命周期：lease、TTL、session 到期后条目会被回收。只调用一次
+`coordinator.Register` 的实例大约一个 TTL 之后就会从注册表里消失，而进程还在正常运行 ——
+此时 `EdgeDistributedHash` 会静默退化成只投本地。用 `cluster.Register` 拿到一个会自动续约的
+`*cluster.Registration`：
+
+```go
+registration, err := cluster.Register(ctx, coordinator, cluster.ServiceInstance{
+    ID:      "worker-a",
+    Service: "agg-workers",
+    RPCAddr: "127.0.0.1:9001",
+}, cluster.WithHeartbeatErrorHandler(func(err error) {
+    log.Printf("heartbeat: %v", err)
+}))
+if err != nil {
+    log.Fatal(err)
+}
+defer registration.Close() // 停止续约并从注册表摘除
+```
+
+- 首次写入是同步的：后端配置错会直接返回给调用方，而不是在 goroutine 里静默失败。
+- 默认续约周期是后端 TTL 的 1/3（最低 100ms），可以用 `cluster.WithHeartbeatInterval` 覆盖。
+- 心跳返回 `cluster.ErrNotRegistered`（条目已被回收）时会自动重新 `Register`。
+- 续约循环不受创建它的请求 context 影响，`Close` 用独立 context 执行 `Unregister`。
+- 最近一次续约失败可以用 `registration.Err()` 读取。
+
 ### Memory
 
 适合本地测试和 demo：
@@ -329,11 +404,12 @@ type Coordinator interface {
 ```go
 coordinator := cluster.NewMemoryCoordinator(30 * time.Second)
 
-_ = coordinator.Register(ctx, cluster.ServiceInstance{
+registration, _ := cluster.Register(ctx, coordinator, cluster.ServiceInstance{
     ID:      "worker-a",
     Service: "agg-workers",
     RPCAddr: "127.0.0.1:9001",
 })
+defer registration.Close()
 ```
 
 ### MySQL
@@ -416,7 +492,14 @@ etcd coordinator 的路径模型：
 /streamlet/services/{service}/{instance-id}
 ```
 
-每个实例写入时绑定 lease TTL。
+`ClientV3` 按 TTL 缓存 lease：同一个 TTL 只 grant 一次，后台跑 `KeepAlive` 续约，写入复用这个
+lease。所以心跳不会每次都产生一个新 lease。用完记得 `Close`，它会 revoke 持有的 lease，让 key
+立刻消失而不是等一个 TTL：
+
+```go
+etcdClient := etcdcoord.NewClientV3(client)
+defer etcdClient.Close()
+```
 
 ### ZooKeeper
 
@@ -513,6 +596,37 @@ runtime := streamlet.NewRuntime(job, streamlet.WithDistributedRouter(router))
 ```
 
 如果 key 被分配到本机实例，runtime 直接本地投递；如果分配到远端实例，router 会通过 RPC 发送。
+
+### 超时与连接
+
+`ClientPool` 有两个可调超时（都在首次使用前设置，零值取默认）：
+
+```go
+pool := rpc.NewClientPool()
+pool.DialTimeout = 3 * time.Second  // 默认 rpc.DefaultDialTimeout
+pool.CallTimeout = 10 * time.Second // 默认 rpc.DefaultCallTimeout，ctx 无 deadline 时生效
+```
+
+拨号在锁外进行，同一地址的并发发送共享一次拨号，所以一个不可达的 peer 不会拖住发往其他 peer 的
+流量。超时以剩余时长（而非绝对时间戳）传给服务端，避免跨机时钟偏移影响 deadline。
+
+### 自定义 Value 类型
+
+线格式是 gob，而 `Record.Value` 是 `any`。gob 不会编码未注册的具体类型，所以自定义 struct
+需要收发两端都注册一次：
+
+```go
+type Order struct {
+    ID     string
+    Amount int
+}
+
+func init() {
+    rpc.RegisterValueType(Order{})
+}
+```
+
+基础类型（`int`/`string`/`float64`/`bool`/`[]byte`/`time.Time`）开箱可用。
 
 ## Dashboard
 
@@ -614,7 +728,7 @@ go test -race ./...
 
 额外的 connector 适配包放在 `connectors/` 下：
 
-- `connectors/udp`：UDP source / sink
+- `connectors/udp`：UDP source / sink（sink 复用一条 socket，实现 `Closer`，管线停止时由 runtime 关闭）
 - `connectors/cron`：cron 触发 source
 - `connectors/tail`：文件 tail / 目录 tail
 - `connectors/syslog`：轻量 syslog source
@@ -664,6 +778,16 @@ kafka.ToKafka(stream, "events-out", &kafka.SinkConfig{
 ```
 
 如果当前流已经是 `Stream[streamlet.Record]`，也可以使用 `kafka.ToKafkaRecords` 避免额外转换。
+
+Kafka sink 是异步投递：`Consume` 只把记录交给 franz-go 的发送缓冲，不等 broker 应答，所以吞吐不
+再被单条记录的一次往返卡住，同一批记录也能真正合并成一个 produce 请求。代价是错误来得晚一
+点：发送失败由 promise 回调记录下来，在之后的 `Consume` / `Flush` / `Close` 中返回，同一个错误
+只报一次。管线停止时 runtime 会调用 `Flush`；`Close` 自己也会先 `Flush` 再关闭连接，所以即使
+调用方跳过 `Flush` 也不会丢掉缓冲里的记录。需要"每条都确认写入"的语义就把 `BatchSize` 之类的
+`kgo.Opt` 调紧，或者在下游自己做去重。
+
+Kafka source 的 offset 是"先投递、再标记、后台按 `CommitInterval`（默认 5s）提交"，属于
+at-least-once：进程崩溃会重放最后一批，不会丢。优雅停止时会把最后一批标记同步提交出去。
 
 Doris sink 算子示例：
 

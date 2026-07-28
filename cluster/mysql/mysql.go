@@ -47,9 +47,22 @@ func (c *Coordinator) Heartbeat(ctx context.Context, id string) error {
 		return sql.ErrConnDone
 	}
 	query := fmt.Sprintf(`UPDATE %s SET updated_at = ?, status = 'online' WHERE id = ?`, c.table())
-	_, err := c.DB.ExecContext(ctx, query, time.Now().Unix(), id)
-	return err
+	res, err := c.DB.ExecContext(ctx, query, time.Now().Unix(), id)
+	if err != nil {
+		return err
+	}
+	// An UPDATE that matched nothing is not a success: the row was deleted, so
+	// the caller has to re-register rather than assume it is still visible. Not
+	// every driver reports RowsAffected, and a silent nil there is better than
+	// failing a heartbeat that probably worked.
+	if affected, err := res.RowsAffected(); err == nil && affected == 0 {
+		return cluster.ErrNotRegistered
+	}
+	return nil
 }
+
+// RegistrationTTL reports the window Instances treats a row as online for.
+func (c *Coordinator) RegistrationTTL() time.Duration { return c.TTL }
 
 func (c *Coordinator) Unregister(ctx context.Context, id string) error {
 	if c.DB == nil {
@@ -87,11 +100,10 @@ func (c *Coordinator) Instances(ctx context.Context, service string) ([]cluster.
 		}
 		if labels != "" {
 			meta, err := cluster.UnmarshalInstance([]byte(labels))
-			if err != nil {
-				return nil, err
+			if err == nil {
+				instance.Labels = meta.Labels
+				instance.Meta = meta.Meta
 			}
-			instance.Labels = meta.Labels
-			instance.Meta = meta.Meta
 		}
 		instance.UpdatedAt = time.Unix(updatedAt, 0)
 		instances = append(instances, instance)

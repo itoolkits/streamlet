@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -55,7 +55,7 @@ type kafkaClient interface {
 	PollFetches(ctx context.Context) kgo.Fetches
 	MarkCommitRecords(rs ...*kgo.Record)
 	CommitUncommittedOffsets(ctx context.Context) error
-	ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults
+	Produce(ctx context.Context, r *kgo.Record, promise func(*kgo.Record, error))
 	Flush(ctx context.Context) error
 	Close()
 }
@@ -115,8 +115,8 @@ func NewSource(name string, cfg *SourceConfig) streamlet.Source {
 							}
 							emitted.Meta["connector"] = "kafka"
 							emitted.Meta["topic"] = message.Topic
-							emitted.Meta["partition"] = fmt.Sprint(message.Partition)
-							emitted.Meta["offset"] = fmt.Sprint(message.Offset)
+							emitted.Meta["partition"] = strconv.FormatInt(int64(message.Partition), 10)
+							emitted.Meta["offset"] = strconv.FormatInt(message.Offset, 10)
 							for k, v := range message.Headers {
 								emitted.Meta["header."+k] = v
 							}
@@ -138,14 +138,22 @@ func NewSource(name string, cfg *SourceConfig) streamlet.Source {
 }
 
 type Sink struct {
-	name      string
-	cfg       *SinkConfig
-	encode    func(streamlet.Record) ([]byte, error)
-	key       func(streamlet.Record) []byte
-	headers   func(streamlet.Record) map[string]string
+	name    string
+	cfg     *SinkConfig
+	encode  func(streamlet.Record) ([]byte, error)
+	key     func(streamlet.Record) []byte
+	headers func(streamlet.Record) map[string]string
+
 	mu        sync.Mutex
 	client    kafkaClient
 	clientErr error
+
+	// produceErr holds the first error a produce promise reported. Produces are
+	// enqueued asynchronously, so a broker failure cannot be returned by the
+	// record that caused it; it surfaces on the next Consume, Flush or Close
+	// instead of being dropped.
+	produceMu  sync.Mutex
+	produceErr error
 }
 
 func NewSink(name string, cfg *SinkConfig) *Sink {
@@ -170,6 +178,12 @@ func (s *Sink) Name() string {
 }
 
 func (s *Sink) Consume(ctx context.Context, record streamlet.Record) error {
+	// A produce that already failed means the sink is broken; report it before
+	// enqueueing more work so the pipeline stops instead of buffering into a
+	// broker it cannot reach.
+	if err := s.takeProduceErr(); err != nil {
+		return err
+	}
 	client, err := s.kafkaClient()
 	if err != nil {
 		return err
@@ -194,8 +208,33 @@ func (s *Sink) Consume(ctx context.Context, record streamlet.Record) error {
 	if !record.Timestamp.IsZero() {
 		msg.Timestamp = record.Timestamp
 	}
-	results := client.ProduceSync(ctx, msg)
-	_, err = results.First()
+	// Async produce: ProduceSync blocked every record on a broker round trip,
+	// which caps the sink at one record per RTT and defeats franz-go's batching.
+	client.Produce(ctx, msg, s.recordProduceResult)
+	return nil
+}
+
+// recordProduceResult keeps the first produce failure. Later ones are dropped:
+// once one batch failed the pipeline is already going down, and the first error
+// is the one that explains why.
+func (s *Sink) recordProduceResult(_ *kgo.Record, err error) {
+	if err == nil {
+		return
+	}
+	s.produceMu.Lock()
+	defer s.produceMu.Unlock()
+	if s.produceErr == nil {
+		s.produceErr = err
+	}
+}
+
+// takeProduceErr returns the pending produce error and clears it, so a single
+// failure is reported exactly once rather than pinning the sink forever.
+func (s *Sink) takeProduceErr() error {
+	s.produceMu.Lock()
+	defer s.produceMu.Unlock()
+	err := s.produceErr
+	s.produceErr = nil
 	return err
 }
 
@@ -206,18 +245,26 @@ func (s *Sink) Flush(ctx context.Context) error {
 	if err != nil || client == nil {
 		return err
 	}
-	return client.Flush(ctx)
+	if err := client.Flush(ctx); err != nil {
+		return err
+	}
+	return s.takeProduceErr()
 }
 
-// Close implements streamlet.Closer. It goes through the same sync.Once as
-// Consume so closing never races with a first-record client construction.
+// Close implements streamlet.Closer. It flushes first so a caller that skips
+// Flush does not silently discard the records still sitting in the producer's
+// buffers.
 func (s *Sink) Close(ctx context.Context) error {
 	client, err := s.currentClient()
 	if err != nil || client == nil {
 		return err
 	}
+	flushErr := client.Flush(ctx)
 	client.Close()
-	return nil
+	if flushErr != nil {
+		return flushErr
+	}
+	return s.takeProduceErr()
 }
 
 // currentClient returns the client only if Consume already built one, so Close
@@ -294,11 +341,10 @@ func messageFromKafkaRecord(record *kgo.Record, topic string, partition int32) M
 }
 
 func defaultDecode(message Message) (streamlet.Record, error) {
+	// No Meta map here: NewSource fills one in with the connector/topic/offset
+	// entries right after, so allocating an empty one per record was pure garbage.
 	record := streamlet.Data(string(message.Key), append([]byte(nil), message.Value...))
 	record.Timestamp = message.Timestamp
-	if record.Meta == nil {
-		record.Meta = make(map[string]string)
-	}
 	return record, nil
 }
 

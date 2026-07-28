@@ -60,7 +60,7 @@ func (c *Coordinator) Heartbeat(ctx context.Context, id string) error {
 		}
 		instance, err := cluster.UnmarshalInstance(data)
 		if err != nil {
-			return err
+			continue
 		}
 		instance.UpdatedAt = time.Now()
 		data, err = cluster.MarshalInstance(instance)
@@ -69,7 +69,26 @@ func (c *Coordinator) Heartbeat(ctx context.Context, id string) error {
 		}
 		return c.Client.Set(ctx, path, data)
 	}
-	return nil
+	// The ephemeral node is gone, which means the session that owned it expired.
+	// Only a fresh Register can bring the instance back.
+	return cluster.ErrNotRegistered
+}
+
+// HeartbeatInstance refreshes the node the caller already knows about, so renewal
+// no longer walks every service to find one instance.
+func (c *Coordinator) HeartbeatInstance(ctx context.Context, instance cluster.ServiceInstance) error {
+	path := c.instancePath(instance.Service, instance.ID)
+	if _, ok, err := c.Client.Get(ctx, path); err != nil {
+		return err
+	} else if !ok {
+		return cluster.ErrNotRegistered
+	}
+	instance.UpdatedAt = time.Now()
+	data, err := cluster.MarshalInstance(instance)
+	if err != nil {
+		return err
+	}
+	return c.Client.Set(ctx, path, data)
 }
 
 func (c *Coordinator) Unregister(ctx context.Context, id string) error {
@@ -109,7 +128,8 @@ func (c *Coordinator) Instances(ctx context.Context, service string) ([]cluster.
 		}
 		instance, err := cluster.UnmarshalInstance(data)
 		if err != nil {
-			return nil, err
+			// One bad node must not hide the rest of the service.
+			continue
 		}
 		instances = append(instances, instance)
 	}

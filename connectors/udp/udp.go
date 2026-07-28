@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	streamlet "github.com/itoolkits/streamlet"
@@ -90,7 +91,20 @@ func NewSource(name string, cfg *SourceConfig) streamlet.Source {
 	})
 }
 
-func NewSink(name string, cfg *SinkConfig) streamlet.Sink {
+// Sink writes one datagram per record over a single reused socket. The first
+// Consume resolves the address and dials; every later one is a bare Write.
+type Sink struct {
+	name   string
+	addr   string
+	encode func(streamlet.Record) ([]byte, error)
+
+	mu      sync.Mutex
+	conn    *net.UDPConn
+	dialErr error
+	closed  bool
+}
+
+func NewSink(name string, cfg *SinkConfig) *Sink {
 	if cfg == nil {
 		cfg = &SinkConfig{}
 	}
@@ -100,27 +114,64 @@ func NewSink(name string, cfg *SinkConfig) streamlet.Sink {
 			return fmt.Append(nil, record.Value), nil
 		}
 	}
-	addr := resolveAddr(cfg.Addr, cfg.Port)
-	return streamlet.NewSink(name, func(ctx context.Context, record streamlet.Record) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		data, err := encode(record)
-		if err != nil {
-			return err
-		}
-		udpAddr, err := net.ResolveUDPAddr("udp", addr)
-		if err != nil {
-			return err
-		}
-		conn, err := net.DialUDP("udp", nil, udpAddr)
-		if err != nil {
-			return err
-		}
-		defer conn.Close()
-		_, err = conn.Write(data)
+	return &Sink{name: name, addr: resolveAddr(cfg.Addr, cfg.Port), encode: encode}
+}
+
+func (s *Sink) Name() string { return s.name }
+
+func (s *Sink) Consume(ctx context.Context, record streamlet.Record) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	data, err := s.encode(record)
+	if err != nil {
 		return err
-	})
+	}
+	conn, err := s.dial()
+	if err != nil {
+		return err
+	}
+	_, err = conn.Write(data)
+	return err
+}
+
+// Close implements streamlet.Closer. A sink that never sent anything never
+// dialed, so this is a no-op rather than an error.
+func (s *Sink) Close(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	if s.conn == nil {
+		return nil
+	}
+	conn := s.conn
+	s.conn = nil
+	return conn.Close()
+}
+
+// dial resolves and connects once. Doing it per record cost a resolve, a socket,
+// a connect and a close on every datagram — four syscalls to send one.
+func (s *Sink) dial() (*net.UDPConn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, net.ErrClosed
+	}
+	if s.conn != nil || s.dialErr != nil {
+		return s.conn, s.dialErr
+	}
+	udpAddr, err := net.ResolveUDPAddr("udp", s.addr)
+	if err != nil {
+		s.dialErr = err
+		return nil, err
+	}
+	conn, err := net.DialUDP("udp", nil, udpAddr)
+	if err != nil {
+		s.dialErr = err
+		return nil, err
+	}
+	s.conn = conn
+	return conn, nil
 }
 
 func resolveAddr(addr string, port int) string {

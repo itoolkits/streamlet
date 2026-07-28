@@ -42,12 +42,16 @@ func (c *MemoryCoordinator) Heartbeat(ctx context.Context, id string) error {
 	defer c.mu.Unlock()
 	instance, ok := c.instances[id]
 	if !ok {
-		return nil
+		return ErrNotRegistered
 	}
 	instance.UpdatedAt = c.clock()
 	c.instances[id] = instance
 	return nil
 }
+
+// RegistrationTTL reports the lifetime a registration gets, so Registration can
+// derive its heartbeat interval from the backend instead of guessing.
+func (c *MemoryCoordinator) RegistrationTTL() time.Duration { return c.ttl }
 
 func (c *MemoryCoordinator) Unregister(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {

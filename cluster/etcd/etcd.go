@@ -54,7 +54,9 @@ func (c *Coordinator) Heartbeat(ctx context.Context, id string) error {
 	for _, item := range items {
 		instance, err := cluster.UnmarshalInstance(item.Value)
 		if err != nil {
-			return err
+			// One corrupt value must not hide every other registration: the
+			// instance being renewed may well be further down the list.
+			continue
 		}
 		if instance.ID != id {
 			continue
@@ -62,8 +64,18 @@ func (c *Coordinator) Heartbeat(ctx context.Context, id string) error {
 		instance.UpdatedAt = time.Now()
 		return c.Register(ctx, instance)
 	}
-	return nil
+	return cluster.ErrNotRegistered
 }
+
+// HeartbeatInstance renews from the instance the caller already holds, so a renewal
+// costs one Put instead of reading and decoding the whole registry.
+func (c *Coordinator) HeartbeatInstance(ctx context.Context, instance cluster.ServiceInstance) error {
+	instance.UpdatedAt = time.Now()
+	return c.Register(ctx, instance)
+}
+
+// RegistrationTTL reports the lease lifetime registrations get.
+func (c *Coordinator) RegistrationTTL() time.Duration { return c.TTL }
 
 func (c *Coordinator) Unregister(ctx context.Context, id string) error {
 	items, err := c.Client.GetPrefix(ctx, c.Prefix+"/services/")
@@ -73,7 +85,7 @@ func (c *Coordinator) Unregister(ctx context.Context, id string) error {
 	for _, item := range items {
 		instance, err := cluster.UnmarshalInstance(item.Value)
 		if err != nil {
-			return err
+			continue
 		}
 		if instance.ID == id {
 			return c.Client.Delete(ctx, item.Key)
@@ -91,11 +103,15 @@ func (c *Coordinator) Instances(ctx context.Context, service string) ([]cluster.
 	for _, item := range items {
 		instance, err := cluster.UnmarshalInstance(item.Value)
 		if err != nil {
-			return nil, err
+			// A single unreadable record used to fail the whole lookup, which
+			// takes down routing for every healthy instance too. Skip it.
+			continue
 		}
 		instances = append(instances, instance)
 	}
-	return instances, nil
+	// etcd expires the lease on its own, but a key can outlive its TTL between
+	// revisions, so apply the same filter the other backends use.
+	return cluster.FilterExpired(instances, c.TTL, time.Now()), nil
 }
 
 func (c *Coordinator) servicePrefix(service string) string {

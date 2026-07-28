@@ -48,10 +48,13 @@ func main() {
 	if err := repo.Init(ctx); err != nil {
 		log.Fatal(err)
 	}
+	var registration *cluster.Registration
 	if db != nil && cfg.WorkerID != "" {
-		if err := registerWorker(ctx, db, cfg); err != nil {
+		reg, err := registerWorker(ctx, db, cfg)
+		if err != nil {
 			log.Fatal(err)
 		}
+		registration = reg
 	}
 
 	engine := NewEngine(repo, nil, nil)
@@ -83,6 +86,14 @@ func main() {
 		_ = server.Shutdown(shutdownCtx)
 		if err := engine.Shutdown(shutdownCtx); err != nil {
 			log.Printf("engine shutdown: %v", err)
+		}
+		// Deregister last: peers should stop seeing this worker only after it has
+		// actually stopped serving. Leaving the row behind would keep them routing
+		// to a dead address until the TTL expires.
+		if registration != nil {
+			if err := registration.Close(); err != nil {
+				log.Printf("worker deregister: %v", err)
+			}
 		}
 	}()
 	log.Printf("streamlet web listening on http://%s", displayAddr(cfg.HTTPAddr))
@@ -131,15 +142,20 @@ func openRepository(ctx context.Context, cfg config) (Repository, *sql.DB, error
 	return NewMySQLRepository(db, cfg.TablePrefix), db, nil
 }
 
-func registerWorker(ctx context.Context, db *sql.DB, cfg config) error {
+// registerWorker keeps this process visible in the coordinator for as long as it
+// runs. A bare Register would be collected once the row aged past the TTL, which
+// silently took the worker out of distributed routing while it was still healthy.
+func registerWorker(ctx context.Context, db *sql.DB, cfg config) (*cluster.Registration, error) {
 	coordinator := clustermysql.NewCoordinator(db, cfg.CoordinatorTable, 30*time.Second)
-	return coordinator.Register(ctx, cluster.ServiceInstance{
+	return cluster.Register(ctx, coordinator, cluster.ServiceInstance{
 		ID:      cfg.WorkerID,
 		Service: cfg.WorkerService,
 		Address: cfg.WorkerAddr,
 		RPCAddr: cfg.WorkerRPCAddr,
 		Labels:  map[string]string{"app": "streamlet-web"},
-	})
+	}, cluster.WithHeartbeatErrorHandler(func(err error) {
+		log.Printf("worker heartbeat: %v", err)
+	}))
 }
 
 func envString(key, fallback string) string {

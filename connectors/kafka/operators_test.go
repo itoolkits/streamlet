@@ -94,13 +94,14 @@ func TestToKafkaBuildsTypedSink(t *testing.T) {
 	if err := streamlet.NewRuntime(job).Run(context.Background()); err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if len(client.produced) != 1 {
-		t.Fatalf("produced = %d", len(client.produced))
+	produced := client.producedRecords()
+	if len(produced) != 1 {
+		t.Fatalf("produced = %d", len(produced))
 	}
-	if got := client.produced[0].Topic; got != "events" {
+	if got := produced[0].Topic; got != "events" {
 		t.Fatalf("topic = %q", got)
 	}
-	if string(client.produced[0].Key) != "k" || string(client.produced[0].Value) != "hello" {
-		t.Fatalf("record = key:%q value:%q", client.produced[0].Key, client.produced[0].Value)
+	if string(produced[0].Key) != "k" || string(produced[0].Value) != "hello" {
+		t.Fatalf("record = key:%q value:%q", produced[0].Key, produced[0].Value)
 	}
 }
