@@ -103,6 +103,9 @@ func requestJSON(t *testing.T, handler http.Handler, method, path, body string) 
 		reader = bytes.NewReader([]byte(body))
 	}
 	req := httptest.NewRequest(method, path, reader)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	return rec

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -158,6 +160,9 @@ func (j *Job) Connect(from, to string, opts ...EdgeOption) *Job {
 	for _, opt := range opts {
 		opt(edge)
 	}
+	if edge.Mode == "" {
+		edge.Mode = EdgeForward
+	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.edges = append(j.edges, edge)
@@ -172,12 +177,7 @@ func (j *Job) Node(name string) (*Node, bool) {
 		return nil, false
 	}
 	clone := *node
-	if len(node.Labels) > 0 {
-		clone.Labels = make(map[string]string, len(node.Labels))
-		for k, v := range node.Labels {
-			clone.Labels[k] = v
-		}
-	}
+	clone.Labels = cloneStringMap(node.Labels)
 	return &clone, true
 }
 
@@ -187,12 +187,7 @@ func (j *Job) Nodes() []Node {
 	out := make([]Node, 0, len(j.nodes))
 	for _, node := range j.nodes {
 		clone := *node
-		if len(node.Labels) > 0 {
-			clone.Labels = make(map[string]string, len(node.Labels))
-			for k, v := range node.Labels {
-				clone.Labels[k] = v
-			}
-		}
+		clone.Labels = cloneStringMap(node.Labels)
 		out = append(out, clone)
 	}
 	sort.Slice(out, func(i, k int) bool { return out[i].Name < out[k].Name })
@@ -204,7 +199,9 @@ func (j *Job) Edges() []Edge {
 	defer j.mu.RUnlock()
 	out := make([]Edge, 0, len(j.edges))
 	for _, edge := range j.edges {
-		out = append(out, *edge)
+		clone := *edge
+		clone.Mode = edgeMode(edge)
+		out = append(out, clone)
 	}
 	return out
 }
@@ -270,13 +267,11 @@ func (j *Job) Validate() error {
 		if _, ok := j.nodes[edge.To]; !ok {
 			return fmt.Errorf("edge target %q does not exist", edge.To)
 		}
-		if edge.Mode == "" {
-			edge.Mode = EdgeForward
-		}
-		if (edge.Mode == EdgeHash || edge.Mode == EdgeDistributedHash) && edge.HashKey == "" {
+		mode := edgeMode(edge)
+		if (mode == EdgeHash || mode == EdgeDistributedHash) && edge.HashKey == "" {
 			return fmt.Errorf("edge %q -> %q uses hash mode without hash key", edge.From, edge.To)
 		}
-		if edge.Mode == EdgeDistributedHash && edge.Service == "" {
+		if mode == EdgeDistributedHash && edge.Service == "" {
 			return fmt.Errorf("edge %q -> %q uses distributed hash mode without service", edge.From, edge.To)
 		}
 		incoming[edge.To]++
@@ -296,9 +291,9 @@ func (j *Job) Validate() error {
 		if len(edges) <= 1 {
 			continue
 		}
-		mode := edges[0].Mode
+		mode := edgeMode(edges[0])
 		for _, edge := range edges[1:] {
-			if edge.Mode != mode {
+			if edgeMode(edge) != mode {
 				return fmt.Errorf("node %q mixes outgoing edge modes; keep one strategy per fan-out", from)
 			}
 		}
@@ -309,6 +304,15 @@ func (j *Job) Validate() error {
 
 	_, err := j.topologicalOrderLocked()
 	return err
+}
+
+// edgeMode reports the effective mode of an edge without mutating it. Connect
+// already normalizes the zero value, so this only guards edges built by hand.
+func edgeMode(edge *Edge) EdgeMode {
+	if edge.Mode == "" {
+		return EdgeForward
+	}
+	return edge.Mode
 }
 
 func validateComponent(component any) error {
@@ -329,8 +333,8 @@ type runtimePlan struct {
 }
 
 func (j *Job) runtimePlan() (runtimePlan, error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	j.mu.RLock()
+	defer j.mu.RUnlock()
 	order, err := j.topologicalOrderLocked()
 	if err != nil {
 		return runtimePlan{}, err
@@ -345,27 +349,31 @@ func (j *Job) runtimePlan() (runtimePlan, error) {
 	}
 	for _, node := range j.nodes {
 		clone := *node
-		if len(node.Labels) > 0 {
-			clone.Labels = make(map[string]string, len(node.Labels))
-			for k, v := range node.Labels {
-				clone.Labels[k] = v
-			}
-		}
+		clone.Labels = cloneStringMap(node.Labels)
 		plan.nodes = append(plan.nodes, clone)
 	}
 	for _, edge := range j.edges {
-		plan.edges = append(plan.edges, *edge)
+		clone := *edge
+		clone.Mode = edgeMode(edge)
+		plan.edges = append(plan.edges, clone)
 	}
 	for name, source := range j.sources {
 		plan.sources[name] = source
 	}
-	for name, processor := range j.processors {
-		plan.processors[name] = processor
-	}
-	for name, sink := range j.sinks {
-		plan.sinks[name] = sink
-	}
+	maps.Copy(plan.processors, j.processors)
+	maps.Copy(plan.sinks, j.sinks)
 	return plan, nil
+}
+
+// cloneStringMap returns an independent copy of m, or nil when m is empty so
+// that JSON snapshots keep omitting the field.
+func cloneStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	maps.Copy(out, m)
+	return out
 }
 
 func (j *Job) Order() ([]string, error) {
@@ -373,8 +381,8 @@ func (j *Job) Order() ([]string, error) {
 }
 
 func (j *Job) TopologicalOrder() ([]string, error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	j.mu.RLock()
+	defer j.mu.RUnlock()
 	return j.topologicalOrderLocked()
 }
 
@@ -400,8 +408,10 @@ func (j *Job) topologicalOrderLocked() ([]string, error) {
 		for _, next := range adj[name] {
 			indegree[next]--
 			if indegree[next] == 0 {
-				queue = append(queue, next)
-				sort.Strings(queue)
+				// Keep the queue sorted so the order is deterministic, but insert at
+				// the right position instead of re-sorting the whole queue.
+				at := sort.SearchStrings(queue, next)
+				queue = slices.Insert(queue, at, next)
 			}
 		}
 	}
@@ -421,17 +431,12 @@ func (j *Job) Snapshot() JobSnapshot {
 			Kind:        node.Kind,
 			Parallelism: node.Parallelism,
 			QueueSize:   node.QueueSize,
-		}
-		if len(node.Labels) > 0 {
-			clone.Labels = make(map[string]string, len(node.Labels))
-			for k, v := range node.Labels {
-				clone.Labels[k] = v
-			}
+			Labels:      cloneStringMap(node.Labels),
 		}
 		job.Nodes = append(job.Nodes, clone)
 	}
 	for _, edge := range j.edges {
-		job.Edges = append(job.Edges, EdgeSnapshot{From: edge.From, To: edge.To, Mode: edge.Mode, HashKey: edge.HashKey})
+		job.Edges = append(job.Edges, EdgeSnapshot{From: edge.From, To: edge.To, Mode: edgeMode(edge), HashKey: edge.HashKey})
 	}
 	sort.Slice(job.Nodes, func(i, k int) bool { return job.Nodes[i].Name < job.Nodes[k].Name })
 	sort.Slice(job.Edges, func(i, k int) bool {

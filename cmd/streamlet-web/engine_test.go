@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -137,7 +138,7 @@ func TestEngineBuildJobAggregatesRuleBranch(t *testing.T) {
 		t.Fatalf("unexpected outbps aggregate: %+v", seen["outbps"])
 	}
 	cancel()
-	if err := handle.Wait(); err != nil && err != context.Canceled {
+	if err := handle.Wait(); err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("wait runtime: %v", err)
 	}
 }

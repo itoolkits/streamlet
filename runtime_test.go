@@ -2,6 +2,7 @@ package streamlet
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"sync"
@@ -332,4 +333,80 @@ func assertDistributedMetric(t *testing.T, snapshot RuntimeSnapshot, action, res
 		}
 	}
 	t.Fatalf("distributed metric action=%q result=%q count=%d not found in %#v", action, result, count, snapshot.Distributed)
+}
+
+// TestRuntimeGracefulCancellationIsNotAFailure covers the case where the caller
+// cancels the parent context: Wait must return nil and no node may be marked
+// failed.
+func TestRuntimeGracefulCancellationIsNotAFailure(t *testing.T) {
+	started := make(chan struct{})
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	blocking := NewSink("blocked", func(ctx context.Context, record Record) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+
+	job := NewJob("graceful").
+		AddSource("input", source, WithQueueSize(1)).
+		AddSink("blocked", blocking, WithQueueSize(1)).
+		Connect("input", "blocked")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runtime := NewRuntime(job)
+	handle, err := runtime.Start(ctx)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	<-started
+	cancel()
+
+	if err := handle.Wait(); err != nil {
+		t.Fatalf("wait after graceful cancel = %v, want nil", err)
+	}
+	snapshot := runtime.Snapshot()
+	if snapshot.Error != "" {
+		t.Fatalf("snapshot error = %q, want empty", snapshot.Error)
+	}
+	for _, node := range snapshot.Job.Nodes {
+		if node.State == StateFailed {
+			t.Fatalf("node %q state = %q after graceful cancel", node.Name, node.State)
+		}
+	}
+}
+
+// TestRuntimeRealFailureStillSurfaces is the counterpart guard: filtering
+// cancellation must not swallow genuine pipeline errors.
+func TestRuntimeRealFailureStillSurfaces(t *testing.T) {
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		return emit(Data("a", 1))
+	})
+	boom := errors.New("sink exploded")
+	sink := NewSink("boom", func(ctx context.Context, record Record) error {
+		return boom
+	})
+
+	job := NewJob("failing").
+		AddSource("input", source, WithQueueSize(1)).
+		AddSink("boom", sink, WithQueueSize(1)).
+		Connect("input", "boom")
+
+	runtime := NewRuntime(job)
+	err := runtime.Run(context.Background())
+	if !errors.Is(err, boom) {
+		t.Fatalf("run = %v, want %v", err, boom)
+	}
+	snapshot := runtime.Snapshot()
+	var failed bool
+	for _, node := range snapshot.Job.Nodes {
+		if node.Name == "boom" && node.State == StateFailed {
+			failed = true
+		}
+	}
+	if !failed {
+		t.Fatalf("sink node not marked failed: %#v", snapshot.Job.Nodes)
+	}
 }

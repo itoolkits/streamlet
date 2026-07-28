@@ -1,0 +1,43 @@
+# golangci-lint configuration. The set is deliberately small: every enabled
+# linter must be actionable on this codebase today, so a red CI always means a
+# real problem.
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - bodyclose
+    - copyloopvar
+    - errorlint
+    - misspell
+    - nilerr
+    - unconvert
+
+linters-settings:
+  errcheck:
+    # Explicit `_ =` already documents an ignored error at the call site.
+    check-blank: false
+  errorlint:
+    errorf: true
+    asserts: true
+    comparison: true
+  govet:
+    enable:
+      - copylocks
+      - loopclosure
+      - nilness
+
+issues:
+  exclude-rules:
+    # Tests intentionally ignore teardown errors and reuse short helper names.
+    - path: _test\.go
+      linters:
+        - errcheck
+  max-issues-per-linter: 0
+  max-same-issues: 0

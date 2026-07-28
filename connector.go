@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"sync"
 	"time"
 )
 
@@ -77,14 +76,6 @@ func TCPSource(name string, conn net.Conn, decode RecordDecoder) Source {
 		}
 		return scanner.Err()
 	})
-}
-
-type PeriodicSource struct {
-	name     string
-	ticker   *time.Ticker
-	interval time.Duration
-	fn       func(time.Time) Record
-	stopOnce sync.Once
 }
 
 func TickerSource(name string, interval time.Duration, fn func(time.Time) Record) Source {

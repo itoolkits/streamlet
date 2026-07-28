@@ -14,8 +14,11 @@ type fakeKafkaClient struct {
 	fetches    []kgo.Fetches
 	commitErr  error
 	produceErr error
+	flushErr   error
 	polls      int
+	marked     int
 	commits    int
+	flushes    int
 	produced   []*kgo.Record
 	closed     bool
 }
@@ -29,9 +32,18 @@ func (f *fakeKafkaClient) PollFetches(ctx context.Context) kgo.Fetches {
 	return fetches
 }
 
-func (f *fakeKafkaClient) CommitRecords(ctx context.Context, rs ...*kgo.Record) error {
-	f.commits += len(rs)
+func (f *fakeKafkaClient) MarkCommitRecords(rs ...*kgo.Record) {
+	f.marked += len(rs)
+}
+
+func (f *fakeKafkaClient) CommitUncommittedOffsets(ctx context.Context) error {
+	f.commits++
 	return f.commitErr
+}
+
+func (f *fakeKafkaClient) Flush(ctx context.Context) error {
+	f.flushes++
+	return f.flushErr
 }
 
 func (f *fakeKafkaClient) ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults {
@@ -74,7 +86,7 @@ func TestMessageFromKafkaRecord(t *testing.T) {
 	}
 }
 
-func TestSourceEmitsRecordsAndCommits(t *testing.T) {
+func TestSourceEmitsRecordsAndMarksOffsets(t *testing.T) {
 	client := &fakeKafkaClient{
 		fetches: []kgo.Fetches{
 			{
@@ -115,8 +127,86 @@ func TestSourceEmitsRecordsAndCommits(t *testing.T) {
 	if records[0].Meta["topic"] != "orders" || records[0].Meta["partition"] != "1" {
 		t.Fatalf("record meta = %+v", records[0].Meta)
 	}
+	// Offsets are marked, not committed per record; the final commit happens once
+	// on the way out so a graceful stop does not replay the batch.
+	if client.marked != 1 {
+		t.Fatalf("marked = %d, want 1", client.marked)
+	}
 	if client.commits != 1 {
-		t.Fatalf("commits = %d", client.commits)
+		t.Fatalf("commits = %d, want 1 (shutdown flush only)", client.commits)
+	}
+}
+
+func TestSourceWithoutGroupDoesNotCommit(t *testing.T) {
+	client := &fakeKafkaClient{
+		fetches: []kgo.Fetches{
+			{
+				{
+					Topics: []kgo.FetchTopic{
+						{
+							Topic: "orders",
+							Partitions: []kgo.FetchPartition{
+								{Records: []*kgo.Record{{Key: []byte("k"), Value: []byte("v")}}},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	old := newClient
+	newClient = func(opts ...kgo.Opt) (kafkaClient, error) { return client, nil }
+	defer func() { newClient = old }()
+
+	source := NewSource("kafka", &SourceConfig{Brokers: []string{"127.0.0.1:9092"}, Topics: []string{"orders"}})
+	_ = source.Run(context.Background(), func(streamlet.Record) error { return nil })
+	if client.marked != 0 || client.commits != 0 {
+		t.Fatalf("marked = %d, commits = %d, want 0/0 without a consumer group", client.marked, client.commits)
+	}
+}
+
+func TestSinkFlushAndCloseAreLifecycleHooks(t *testing.T) {
+	client := &fakeKafkaClient{}
+	old := newClient
+	newClient = func(opts ...kgo.Opt) (kafkaClient, error) { return client, nil }
+	defer func() { newClient = old }()
+
+	sink := NewSink("kafka", &SinkConfig{Brokers: []string{"127.0.0.1:9092"}, Topic: "events"})
+	// An untouched sink never dialed, so the hooks must be no-ops.
+	if err := sink.Flush(context.Background()); err != nil {
+		t.Fatalf("flush before consume: %v", err)
+	}
+	if err := sink.Close(context.Background()); err != nil {
+		t.Fatalf("close before consume: %v", err)
+	}
+	if client.flushes != 0 || client.closed {
+		t.Fatalf("hooks touched an unused client: flushes=%d closed=%v", client.flushes, client.closed)
+	}
+
+	if err := sink.Consume(context.Background(), streamlet.Data("k", "v")); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	if err := sink.Flush(context.Background()); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if err := sink.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if client.flushes != 1 {
+		t.Fatalf("flushes = %d, want 1", client.flushes)
+	}
+	if !client.closed {
+		t.Fatal("client not closed")
+	}
+}
+
+func TestSinkSatisfiesLifecycleInterfaces(t *testing.T) {
+	var sink any = NewSink("kafka", &SinkConfig{Brokers: []string{"127.0.0.1:9092"}, Topic: "events"})
+	if _, ok := sink.(streamlet.Flusher); !ok {
+		t.Fatal("Sink does not implement streamlet.Flusher")
+	}
+	if _, ok := sink.(streamlet.Closer); !ok {
+		t.Fatal("Sink does not implement streamlet.Closer")
 	}
 }
 

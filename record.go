@@ -27,7 +27,7 @@ type Record struct {
 	Kind      Kind              `json:"kind"`
 	Key       string            `json:"key,omitempty"`
 	Value     any               `json:"value,omitempty"`
-	Timestamp time.Time         `json:"timestamp,omitempty"`
+	Timestamp time.Time         `json:"timestamp,omitzero"`
 	Meta      map[string]string `json:"meta,omitempty"`
 	RouteTo   []string          `json:"routeTo,omitempty"`
 }
@@ -65,12 +65,7 @@ func RouteTo(rec Record, targets ...string) Record {
 
 func (r Record) Clone() Record {
 	clone := r
-	if len(r.Meta) > 0 {
-		clone.Meta = make(map[string]string, len(r.Meta))
-		for k, v := range r.Meta {
-			clone.Meta[k] = v
-		}
-	}
+	clone.Meta = cloneStringMap(r.Meta)
 	if len(r.RouteTo) > 0 {
 		clone.RouteTo = append([]string(nil), r.RouteTo...)
 	}
