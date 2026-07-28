@@ -30,8 +30,15 @@ type SourceConfig struct {
 	ConsumerGroup string
 	ClientID      string
 	Decode        func(Message) (streamlet.Record, error)
-	Options       []kgo.Opt
+	// CommitInterval controls how often marked offsets are committed in the
+	// background. Defaults to DefaultCommitInterval.
+	CommitInterval time.Duration
+	Options        []kgo.Opt
 }
+
+// DefaultCommitInterval matches franz-go's own default and keeps the source off
+// the per-record commit path.
+const DefaultCommitInterval = 5 * time.Second
 
 type SinkConfig struct {
 	Brokers   []string
@@ -46,8 +53,10 @@ type SinkConfig struct {
 
 type kafkaClient interface {
 	PollFetches(ctx context.Context) kgo.Fetches
-	CommitRecords(ctx context.Context, rs ...*kgo.Record) error
+	MarkCommitRecords(rs ...*kgo.Record)
+	CommitUncommittedOffsets(ctx context.Context) error
 	ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults
+	Flush(ctx context.Context) error
 	Close()
 }
 
@@ -69,6 +78,17 @@ func NewSource(name string, cfg *SourceConfig) streamlet.Source {
 			return err
 		}
 		defer client.Close()
+
+		grouped := cfg.ConsumerGroup != ""
+		if grouped {
+			// Marks are autocommitted in the background; flush the last ones on the
+			// way out so a graceful stop does not replay the final batch.
+			defer func() {
+				commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitInterval(cfg))
+				defer cancel()
+				_ = client.CommitUncommittedOffsets(commitCtx)
+			}()
+		}
 
 		for {
 			fetches := client.PollFetches(ctx)
@@ -103,10 +123,11 @@ func NewSource(name string, cfg *SourceConfig) streamlet.Source {
 							if err := emit(emitted); err != nil {
 								return err
 							}
-							if cfg.ConsumerGroup != "" {
-								if err := client.CommitRecords(ctx, record); err != nil {
-									return err
-								}
+							if grouped {
+								// Mark only: franz-go's autocommit picks marks up on its
+								// own interval, so a crash replays the batch instead of
+								// dropping it (at-least-once).
+								client.MarkCommitRecords(record)
 							}
 						}
 					}
@@ -122,7 +143,7 @@ type Sink struct {
 	encode    func(streamlet.Record) ([]byte, error)
 	key       func(streamlet.Record) []byte
 	headers   func(streamlet.Record) map[string]string
-	once      sync.Once
+	mu        sync.Mutex
 	client    kafkaClient
 	clientErr error
 }
@@ -178,16 +199,42 @@ func (s *Sink) Consume(ctx context.Context, record streamlet.Record) error {
 	return err
 }
 
-func (s *Sink) Close() {
-	if s.client != nil {
-		s.client.Close()
+// Flush implements streamlet.Flusher: the runtime calls it once no further
+// record can reach the sink, so buffered produces land before Close.
+func (s *Sink) Flush(ctx context.Context) error {
+	client, err := s.currentClient()
+	if err != nil || client == nil {
+		return err
 	}
+	return client.Flush(ctx)
+}
+
+// Close implements streamlet.Closer. It goes through the same sync.Once as
+// Consume so closing never races with a first-record client construction.
+func (s *Sink) Close(ctx context.Context) error {
+	client, err := s.currentClient()
+	if err != nil || client == nil {
+		return err
+	}
+	client.Close()
+	return nil
+}
+
+// currentClient returns the client only if Consume already built one, so Close
+// on an unused sink is a no-op rather than a dial.
+func (s *Sink) currentClient() (kafkaClient, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.client, s.clientErr
 }
 
 func (s *Sink) kafkaClient() (kafkaClient, error) {
-	s.once.Do(func() {
-		s.client, s.clientErr = newKafkaSinkClient(s.cfg)
-	})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client != nil || s.clientErr != nil {
+		return s.client, s.clientErr
+	}
+	s.client, s.clientErr = newKafkaSinkClient(s.cfg)
 	return s.client, s.clientErr
 }
 
@@ -200,9 +247,24 @@ func newKafkaSourceClient(cfg *SourceConfig) (kafkaClient, error) {
 	}
 	opts := append([]kgo.Opt{kgo.SeedBrokers(cfg.Brokers...), kgo.ConsumeTopics(cfg.Topics...), kgo.ClientID(defaultClientID(cfg.ClientID))}, cfg.Options...)
 	if cfg.ConsumerGroup != "" {
-		opts = append(opts, kgo.ConsumerGroup(cfg.ConsumerGroup), kgo.DisableAutoCommit())
+		// AutoCommitMarks is the at-least-once shape: only records the source has
+		// already handed downstream get marked, and autocommit ships the marks in
+		// the background instead of blocking every record on a broker round-trip.
+		opts = append(opts,
+			kgo.ConsumerGroup(cfg.ConsumerGroup),
+			kgo.AutoCommitMarks(),
+			kgo.AutoCommitInterval(commitInterval(cfg)),
+		)
 	}
 	return newClient(opts...)
+}
+
+// commitInterval resolves the effective autocommit interval for cfg.
+func commitInterval(cfg *SourceConfig) time.Duration {
+	if cfg.CommitInterval > 0 {
+		return cfg.CommitInterval
+	}
+	return DefaultCommitInterval
 }
 
 func newKafkaSinkClient(cfg *SinkConfig) (kafkaClient, error) {
@@ -220,7 +282,7 @@ func messageFromKafkaRecord(record *kgo.Record, topic string, partition int32) M
 		Offset:    record.Offset,
 		Key:       append([]byte(nil), record.Key...),
 		Value:     append([]byte(nil), record.Value...),
-		Timestamp: time.Time(record.Timestamp),
+		Timestamp: record.Timestamp,
 	}
 	if len(record.Headers) > 0 {
 		msg.Headers = make(map[string]string, len(record.Headers))

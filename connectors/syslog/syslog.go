@@ -56,7 +56,8 @@ func NewSource(name string, cfg *SourceConfig) streamlet.Source {
 			}
 			n, remote, err := listener.ReadFrom(buf)
 			if err != nil {
-				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				var ne net.Error
+				if errors.As(err, &ne) && ne.Timeout() {
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
@@ -98,7 +99,8 @@ func runSyslogTCP(ctx context.Context, network, addr string, decode func([]byte)
 		}
 		conn, err := listener.Accept()
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()

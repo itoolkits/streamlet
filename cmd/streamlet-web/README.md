@@ -4,28 +4,50 @@
 
 ## 启动方式
 
-开发模式默认使用内存元数据仓库，不需要 MySQL：
+开发模式默认使用内存元数据仓库，不需要 MySQL，且默认只监听回环地址：
 
 ```bash
-go run ./cmd/streamlet-web -http :8080
+go run ./cmd/streamlet-web -http 127.0.0.1:8080
 ```
 
 生产元数据可以使用 MySQL：
 
 ```bash
 go run ./cmd/streamlet-web \
-  -http :8080 \
+  -http 0.0.0.0:8080 \
+  -auth-token "$(openssl rand -hex 32)" \
   -mysql-dsn 'user:pass@tcp(127.0.0.1:3306)/streamlet?parseTime=true' \
   -table-prefix streamlet_web
 ```
 
 设置 `-mysql-dsn` 后，程序启动时会自动创建缺失的元数据表。设置 `-worker-id` 后，程序还会通过已有的 MySQL coordinator 表注册当前 worker。
 
+## 访问控制
+
+每个写接口都会直接操作真实的 Kafka consumer 和 Doris 写入，所以：
+
+- 默认监听 `127.0.0.1:8080`。绑定到非回环地址时**必须**提供 `-auth-token`，否则启动即拒绝。
+- 带 token 时，除页面本身（`GET /`）外的所有请求都需要 `Authorization: Bearer <token>`。页面会在收到 401 后提示输入，token 只存在 `sessionStorage` 里。
+- 非 GET 请求会校验 `Sec-Fetch-Site` / `Origin`：跨站请求返回 403。可用 `-trusted-origins` 放行反向代理域名。
+- `POST`/`PUT`/`PATCH` 必须是 `application/json`（HTML 表单发不出这个类型），请求体上限 256 KiB。
+- Doris 密码只写不读：接口永不返回密码，只返回 `dorisPasswordSet`；提交时留空表示保持原值。
+
+## 错误语义
+
+- `400`：请求本身的问题（校验失败、集群未启用、没有启用的规则），响应里带具体原因。
+- `404`：资源不存在，或 ID 不符合 `[A-Za-z0-9_-]{1,128}`。
+- `409`：集群还在停止中（`DELETE` 时停不下来就不会删配置），或进程正在退出。
+- `500`：服务端故障（如 MySQL 不可用），响应固定为 `internal error`，真实原因只写日志，避免把 DSN、主机名泄露给调用方。
+
+保存集群或规则时，如果配置已落库但运行中的集群重启失败，接口仍返回 `200`/`201`，并在响应里附带 `restartError`，页面会提示“运行中的集群未重启”。这样配置状态和运行状态不会被静默地混为一谈。
+
 ## 配置项
 
 所有 flag 都可以通过环境变量传入：
 
-- `STREAMLET_WEB_HTTP`：HTTP 监听地址，默认 `:8080`。
+- `STREAMLET_WEB_HTTP`：HTTP 监听地址，默认 `127.0.0.1:8080`。
+- `STREAMLET_WEB_AUTH_TOKEN`：bearer token；监听非回环地址时必填。
+- `STREAMLET_WEB_TRUSTED_ORIGINS`：允许发起写请求的额外 Origin，逗号分隔。
 - `STREAMLET_WEB_MYSQL_DSN`：可选 MySQL DSN，用于规则、集群等元数据存储。
 - `STREAMLET_WEB_TABLE_PREFIX`：元数据表前缀，默认 `streamlet_web`。
 - `STREAMLET_WEB_COORDINATOR_TABLE`：MySQL coordinator 表名，默认 `streamlet_instances`。
@@ -54,11 +76,10 @@ go run ./cmd/streamlet-web \
 
 统一处理链路如下：
 
-1. 使用 `connectors/kafka.NewSource` 消费 Kafka 消息。
-2. 使用应用内 decoder 解析统一指标 envelope。
+1. 使用 `connectors/kafka.NewSource` 消费 Kafka 消息。2. 使用应用内 decoder 解析统一指标 envelope。
 3. 将 `data[]` 展开为单条指标记录。
 4. 每条启用规则生成一条 Streamlet 分支；`aggregate` 模式会继续挂窗口节点，`direct` 模式会跳过窗口节点。
-5. 使用 `connectors/doris.NewSink` 将结果写入 Doris Stream Load。
+5. 使用 `connectors/doris.NewSink` 将结果攒批写入 Doris Stream Load。
 6. 通过 `/api/runtime` 查看集群级总览，通过 `/api/clusters/{id}/runtime` 查看原始 Runtime 快照，通过 `/api/clusters/{id}/runtime/detail` 查看节点级运行详情。
 
 Kafka 数据格式示例：
@@ -76,6 +97,16 @@ Kafka 数据格式示例：
   ]
 }
 ```
+
+## Doris 批量写入
+
+集群配置里的三个字段直接透传给 Doris sink，留空即使用连接器默认值：
+
+- `dorisBatchSize`：攒够多少行发一次 Stream Load，默认 500。
+- `dorisFlushInterval`：Go duration 字符串，数据流静默这么久就把缓存写出去，默认 `1s`。每来一条记录都会重置这个计时器，所以持续有数据时会一直攒批。
+- `dorisMaxRetries`：批次写入失败的额外重试次数，默认 0。重试沿用同一个 label，Doris 按 label 去重。
+
+除此之外，缓存字节数超过 8 MiB、最早那行等待超过 5s，以及集群停止（runtime 调用 `Flush`）时也会触发写入，所以不会出现“最后一个不满的批次丢了”的情况。
 
 ## 规则配置
 

@@ -55,16 +55,21 @@ func TestSourceReadsDatagram(t *testing.T) {
 		})
 	}()
 
-	conn, err := net.Dial("udp", addr)
+	target, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
-		t.Fatalf("dial udp: %v", err)
+		t.Fatalf("resolve target: %v", err)
+	}
+	// An unconnected socket is used on purpose: a connected one surfaces the ICMP
+	// port-unreachable as a write error while the source goroutine is still binding.
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
 	}
 	defer conn.Close()
 
-	deadline := time.After(time.Second)
+	deadline := time.After(5 * time.Second)
 	for {
-		_, err = conn.Write([]byte("message"))
-		if err != nil {
+		if _, err := conn.WriteTo([]byte("message"), target); err != nil {
 			t.Fatalf("write udp: %v", err)
 		}
 		select {
@@ -84,7 +89,7 @@ func TestSourceReadsDatagram(t *testing.T) {
 				if err != nil && !errors.Is(err, context.Canceled) {
 					t.Fatalf("source returned: %v", err)
 				}
-			case <-time.After(time.Second):
+			case <-time.After(5 * time.Second):
 				t.Fatal("source did not stop")
 			}
 			return

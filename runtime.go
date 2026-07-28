@@ -38,10 +38,21 @@ func WithDistributedRouter(router DistributedRouter) RuntimeOption {
 	}
 }
 
+// WithShutdownTimeout bounds how long each node's Flush/Close hook may run
+// during teardown. Zero or negative keeps DefaultShutdownTimeout.
+func WithShutdownTimeout(timeout time.Duration) RuntimeOption {
+	return func(r *Runtime) {
+		if timeout > 0 {
+			r.shutdownTimeout = timeout
+		}
+	}
+}
+
 type Runtime struct {
-	job    *Job
-	store  state.Store
-	router DistributedRouter
+	job             *Job
+	store           state.Store
+	router          DistributedRouter
+	shutdownTimeout time.Duration
 
 	mu         sync.RWMutex
 	started    bool
@@ -118,7 +129,7 @@ type dispatcher struct {
 }
 
 func NewRuntime(job *Job, opts ...RuntimeOption) *Runtime {
-	r := &Runtime{job: job, distMetrics: make(map[distributedMetricKey]uint64)}
+	r := &Runtime{job: job, shutdownTimeout: DefaultShutdownTimeout, distMetrics: make(map[distributedMetricKey]uint64)}
 	for _, opt := range opts {
 		opt(r)
 	}
@@ -365,6 +376,7 @@ func (r *Runtime) run(ctx context.Context, handle *Handle) {
 			go func(name string, nr *nodeRuntime) {
 				defer wg.Done()
 				r.runSource(ctx, name, nr, fail)
+				r.shutdownNode(ctx, name, nr, fail)
 				r.closeOutputs(name)
 			}(name, node)
 		default:
@@ -379,21 +391,32 @@ func (r *Runtime) run(ctx context.Context, handle *Handle) {
 				}(name, node)
 			}
 			wg.Add(1)
-			go func(name string, localWG *sync.WaitGroup) {
+			go func(name string, nr *nodeRuntime, localWG *sync.WaitGroup) {
 				defer wg.Done()
 				localWG.Wait()
+				// Flush before closing outputs so a buffering processor can still
+				// emit downstream.
+				r.shutdownNode(ctx, name, nr, fail)
 				r.closeOutputs(name)
-			}(name, &localWG)
+			}(name, node, &localWG)
 		}
 	}
 
 	wg.Wait()
-	if err := context.Cause(ctx); err != nil && r.Err() == nil {
+	// context.Cause reports Canceled for an ordinary parent cancellation (Ctrl-C,
+	// graceful shutdown). Only a cause the pipeline itself raised is a failure.
+	if err := context.Cause(ctx); err != nil && !isCancellation(err) && r.Err() == nil {
 		r.fail(err)
 	}
 	if r.store != nil {
 		_ = r.Checkpoint(context.Background(), "final")
 	}
+}
+
+// isCancellation reports whether err is a plain context cancellation rather than
+// a pipeline failure propagated through cancelWithCause.
+func isCancellation(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (r *Runtime) build() error {
@@ -453,7 +476,7 @@ func (r *Runtime) runSource(ctx context.Context, name string, nr *nodeRuntime, f
 		nr.out.Add(1)
 		return nil
 	})
-	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+	if err != nil && !isCancellation(err) {
 		fail(err)
 		r.failNode(nr, err)
 		return
@@ -473,6 +496,19 @@ func (r *Runtime) runConsumer(ctx context.Context, name string, nr *nodeRuntime,
 	if impl == nil {
 		return
 	}
+	// handle centralizes the "an error came out of the pipeline" decision so a
+	// graceful cancellation does not get recorded as a node failure.
+	handle := func(err error) bool {
+		if err == nil {
+			return true
+		}
+		if isCancellation(err) {
+			return false
+		}
+		fail(err)
+		r.failNode(nr, err)
+		return false
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -484,24 +520,18 @@ func (r *Runtime) runConsumer(ctx context.Context, name string, nr *nodeRuntime,
 			nr.depth.Add(-1)
 			nr.in.Add(1)
 			if record.Kind == KindBarrier {
-				if err := r.handleBarrier(ctx, name, record); err != nil {
-					fail(err)
-					r.failNode(nr, err)
+				if !handle(r.handleBarrier(ctx, name, record)) {
 					return
 				}
 				continue
 			}
 			if record.Kind == KindWatermark {
-				if err := r.consume(ctx, name, impl, record); err != nil {
-					fail(err)
-					r.failNode(nr, err)
+				if !handle(r.consume(ctx, name, impl, record)) {
 					return
 				}
 				continue
 			}
-			if err := r.consume(ctx, name, impl, record); err != nil {
-				fail(err)
-				r.failNode(nr, err)
+			if !handle(r.consume(ctx, name, impl, record)) {
 				return
 			}
 			nr.out.Add(1)
@@ -519,6 +549,42 @@ func (r *Runtime) consumer(name string) any {
 		return processor
 	}
 	return nil
+}
+
+// component resolves a node name to its implementation regardless of kind.
+func (r *Runtime) component(name string) any {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if source, ok := r.sources[name]; ok {
+		return source
+	}
+	if sink, ok := r.sinks[name]; ok {
+		return sink
+	}
+	if processor, ok := r.processors[name]; ok {
+		return processor
+	}
+	return nil
+}
+
+// shutdownNode runs the node's Flush and Close hooks exactly once, after its
+// last worker has stopped and before its outputs are closed. Hook failures are
+// real failures: a sink that cannot flush has lost data.
+func (r *Runtime) shutdownNode(ctx context.Context, name string, nr *nodeRuntime, fail func(error)) {
+	impl := r.component(name)
+	if impl == nil {
+		return
+	}
+	if err := flushComponent(ctx, impl, r.shutdownTimeout); err != nil {
+		err = fmt.Errorf("flush node %q: %w", name, err)
+		fail(err)
+		r.failNode(nr, err)
+	}
+	if err := closeComponent(ctx, impl, r.shutdownTimeout); err != nil {
+		err = fmt.Errorf("close node %q: %w", name, err)
+		fail(err)
+		r.failNode(nr, err)
+	}
 }
 
 func (r *Runtime) consume(ctx context.Context, name string, impl any, record Record) error {
@@ -542,10 +608,6 @@ func (r *Runtime) handleBarrier(ctx context.Context, _ string, record Record) er
 		return r.Checkpoint(ctx, checkpoint)
 	}
 	return nil
-}
-
-func (r *Runtime) forwardControl(ctx context.Context, from string, record Record) error {
-	return r.emit(ctx, from, record)
 }
 
 func (r *Runtime) emit(ctx context.Context, from string, record Record) error {

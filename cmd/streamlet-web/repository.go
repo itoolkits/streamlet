@@ -26,6 +26,17 @@ type Repository interface {
 
 var ErrNotFound = errors.New("not found")
 
+// ErrInvalid marks an error caused by the request itself, so handlers can answer
+// 400 with the message while everything else stays a 500 with a generic body.
+// Without the split, a MySQL dial failure was reported as "400 dial tcp
+// 10.0.0.5:3306: connection refused" to any client.
+var ErrInvalid = errors.New("invalid request")
+
+// invalidf builds a client-visible validation error.
+func invalidf(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{ErrInvalid}, args...)...)
+}
+
 type MemoryRepository struct {
 	mu       sync.RWMutex
 	clusters map[string]ClusterConfig
@@ -80,8 +91,11 @@ func (r *MemoryRepository) SaveCluster(ctx context.Context, cluster ClusterConfi
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if existing, ok := r.clusters[cluster.ID]; ok && !existing.CreatedAt.IsZero() {
-		cluster.CreatedAt = existing.CreatedAt
+	if existing, ok := r.clusters[cluster.ID]; ok {
+		if !existing.CreatedAt.IsZero() {
+			cluster.CreatedAt = existing.CreatedAt
+		}
+		cluster.DorisPassword = keepPassword(cluster.DorisPassword, existing.DorisPassword)
 	}
 	r.clusters[cluster.ID] = cluster
 	return cluster, nil
@@ -274,9 +288,12 @@ func (r *MySQLRepository) SaveCluster(ctx context.Context, cluster ClusterConfig
 	if cluster.ID == "" {
 		cluster.ID = newID("cluster", now)
 	}
-	if existing, err := r.GetCluster(ctx, cluster.ID); err == nil && !existing.CreatedAt.IsZero() {
-		cluster.CreatedAt = existing.CreatedAt
-	} else if err != nil && !errors.Is(err, ErrNotFound) {
+	if existing, err := r.GetCluster(ctx, cluster.ID); err == nil {
+		if !existing.CreatedAt.IsZero() {
+			cluster.CreatedAt = existing.CreatedAt
+		}
+		cluster.DorisPassword = keepPassword(cluster.DorisPassword, existing.DorisPassword)
+	} else if !errors.Is(err, ErrNotFound) {
 		return ClusterConfig{}, err
 	}
 	if err := cluster.Validate(); err != nil {
@@ -298,7 +315,7 @@ func (r *MySQLRepository) DeleteCluster(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE cluster_id = ?", r.ruleTable()), id)
 	if err != nil {
 		return err
@@ -442,6 +459,16 @@ func quoteIdent(name string) string {
 
 func newID(prefix string, now time.Time) string {
 	return fmt.Sprintf("%s-%d", prefix, now.UnixNano())
+}
+
+// keepPassword implements the write-only password contract: an empty incoming
+// value means "unchanged", because the API never hands the current one back for
+// the client to echo.
+func keepPassword(incoming, existing string) string {
+	if incoming == "" {
+		return existing
+	}
+	return incoming
 }
 
 func sortClusters(clusters []ClusterConfig) {

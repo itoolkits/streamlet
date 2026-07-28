@@ -27,7 +27,13 @@ type Engine struct {
 
 	mu       sync.RWMutex
 	runtimes map[string]*clusterRuntime
+	locks    map[string]*sync.Mutex
+	closed   bool
 }
+
+// ErrEngineClosed is returned once Shutdown ran: a late HTTP request must not
+// resurrect a runtime the process is already draining.
+var ErrEngineClosed = errors.New("engine is shut down")
 
 type clusterRuntime struct {
 	cluster ClusterConfig
@@ -45,33 +51,91 @@ func NewEngine(repo Repository, sourceFactory SourceFactory, sinkFactory SinkFac
 	if sinkFactory == nil {
 		sinkFactory = dorisSinkFactory
 	}
-	return &Engine{repo: repo, sourceFactory: sourceFactory, sinkFactory: sinkFactory, runtimes: make(map[string]*clusterRuntime)}
+	return &Engine{
+		repo:          repo,
+		sourceFactory: sourceFactory,
+		sinkFactory:   sinkFactory,
+		runtimes:      make(map[string]*clusterRuntime),
+		locks:         make(map[string]*sync.Mutex),
+	}
+}
+
+// clusterLock returns the mutex that serialises start/stop/restart for one
+// cluster. e.mu only guards the maps; it is released while a runtime is being
+// built or drained, so a slow stop cannot block Snapshot or Summaries.
+func (e *Engine) clusterLock(id string) *sync.Mutex {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.locks == nil {
+		e.locks = make(map[string]*sync.Mutex)
+	}
+	lock, ok := e.locks[id]
+	if !ok {
+		lock = &sync.Mutex{}
+		e.locks[id] = lock
+	}
+	return lock
+}
+
+func (e *Engine) isClosed() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.closed
+}
+
+// register publishes entry as the live runtime for id. It refuses once Shutdown
+// has run so a request racing process exit cannot leave an orphan runtime behind.
+func (e *Engine) register(id string, entry *clusterRuntime) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return ErrEngineClosed
+	}
+	if e.runtimes == nil {
+		e.runtimes = make(map[string]*clusterRuntime)
+	}
+	e.runtimes[id] = entry
+	return nil
 }
 
 func (e *Engine) StartCluster(ctx context.Context, id string) error {
 	if e == nil || e.repo == nil {
 		return errors.New("engine repository is required")
 	}
+	if e.isClosed() {
+		return ErrEngineClosed
+	}
+	lock := e.clusterLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	return e.startLocked(ctx, id)
+}
+
+// startLocked assumes the caller holds the cluster lock, which is what makes
+// "stop the old runtime, then start the new one" a single atomic step: without it
+// two concurrent starts both stopped nothing and both registered, leaking one
+// runtime that nothing could ever cancel.
+func (e *Engine) startLocked(ctx context.Context, id string) error {
 	cluster, err := e.repo.GetCluster(ctx, id)
 	if err != nil {
 		return err
 	}
 	if !cluster.Enabled {
-		return fmt.Errorf("cluster %q is disabled", id)
+		return invalidf("cluster %q is disabled", id)
 	}
 	rules, err := e.repo.ListEnabledRules(ctx, id)
 	if err != nil {
 		return err
 	}
 	if len(rules) == 0 {
-		return fmt.Errorf("cluster %q has no enabled rules", id)
+		return invalidf("cluster %q has no enabled rules", id)
 	}
 	job, err := e.BuildJob(cluster, rules)
 	if err != nil {
 		return err
 	}
 
-	if err := e.StopCluster(ctx, id); err != nil && !errors.Is(err, ErrNotFound) {
+	if err := e.stopLocked(ctx, id); err != nil && !errors.Is(err, ErrNotFound) {
 		return err
 	}
 	runtimeCtx, cancel := context.WithCancel(context.Background())
@@ -82,9 +146,11 @@ func (e *Engine) StartCluster(ctx context.Context, id string) error {
 		return err
 	}
 	entry := &clusterRuntime{cluster: cluster, rules: rules, runtime: runtime, handle: handle, cancel: cancel}
-	e.mu.Lock()
-	e.runtimes[id] = entry
-	e.mu.Unlock()
+	if err := e.register(id, entry); err != nil {
+		cancel()
+		_ = handle.Wait()
+		return err
+	}
 	go func() {
 		err := handle.Wait()
 		if err != nil && errors.Is(err, context.Canceled) {
@@ -103,6 +169,13 @@ func (e *Engine) StopCluster(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	lock := e.clusterLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	return e.stopLocked(ctx, id)
+}
+
+func (e *Engine) stopLocked(ctx context.Context, id string) error {
 	e.mu.Lock()
 	entry, ok := e.runtimes[id]
 	if ok {
@@ -113,29 +186,94 @@ func (e *Engine) StopCluster(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	entry.cancel()
-	if entry.handle != nil {
+	if entry.handle == nil {
+		return nil
+	}
+	// Wait on the handle, but stay bounded by ctx: a node stuck in a shutdown hook
+	// must not hold the caller (or the process shutdown budget) forever. The entry
+	// is already unregistered, so a late drain cannot be observed as running.
+	select {
+	case <-entry.handle.Done():
 		if err := entry.handle.Wait(); err != nil && !errors.Is(err, context.Canceled) {
 			return err
 		}
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("cluster %q did not stop in time: %w", id, ctx.Err())
 	}
-	return nil
 }
 
 func (e *Engine) RestartCluster(ctx context.Context, id string) error {
-	if err := e.StopCluster(ctx, id); err != nil && !errors.Is(err, ErrNotFound) {
+	if e == nil || e.repo == nil {
+		return errors.New("engine repository is required")
+	}
+	if e.isClosed() {
+		return ErrEngineClosed
+	}
+	lock := e.clusterLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := e.stopLocked(ctx, id); err != nil && !errors.Is(err, ErrNotFound) {
 		return err
 	}
-	return e.StartCluster(ctx, id)
+	return e.startLocked(ctx, id)
+}
+
+// Shutdown stops every running cluster and refuses further starts. Without it a
+// process exit left the pipelines running until the OS reaped them, so sinks
+// never reached their flush hook and in-flight records were lost.
+func (e *Engine) Shutdown(ctx context.Context) error {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil
+	}
+	e.closed = true
+	ids := make([]string, 0, len(e.runtimes))
+	for id := range e.runtimes {
+		ids = append(ids, id)
+	}
+	e.mu.Unlock()
+	sort.Strings(ids)
+	var errs []error
+	for _, id := range ids {
+		lock := e.clusterLock(id)
+		lock.Lock()
+		err := e.stopLocked(ctx, id)
+		lock.Unlock()
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			errs = append(errs, fmt.Errorf("stop cluster %q: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// runtimeFor returns the live runtime for id together with the last job error,
+// both read under the lock the Wait goroutine writes err with — reading entry.err
+// after releasing the lock was a data race.
+func (e *Engine) runtimeFor(id string) (*streamlet.Runtime, string, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	entry, ok := e.runtimes[id]
+	if !ok || entry.runtime == nil {
+		return nil, "", false
+	}
+	lastErr := ""
+	if entry.err != nil {
+		lastErr = entry.err.Error()
+	}
+	return entry.runtime, lastErr, true
 }
 
 func (e *Engine) Snapshot(id string) (streamlet.RuntimeSnapshot, bool) {
-	e.mu.RLock()
-	entry, ok := e.runtimes[id]
-	e.mu.RUnlock()
-	if !ok || entry.runtime == nil {
+	runtime, _, ok := e.runtimeFor(id)
+	if !ok {
 		return streamlet.RuntimeSnapshot{}, false
 	}
-	return entry.runtime.Snapshot(), true
+	return runtime.Snapshot(), true
 }
 
 func (e *Engine) Summaries(ctx context.Context) ([]RuntimeSummary, error) {
@@ -175,13 +313,11 @@ func (e *Engine) RuntimeDetail(ctx context.Context, clusterID string) (RuntimeDe
 	if cluster.ID == "" {
 		return RuntimeDetail{}, ErrNotFound
 	}
-	e.mu.RLock()
-	entry, ok := e.runtimes[clusterID]
-	e.mu.RUnlock()
-	if !ok || entry.runtime == nil {
+	runtime, lastErr, ok := e.runtimeFor(clusterID)
+	if !ok {
 		return RuntimeDetail{ClusterID: cluster.ID, Name: cluster.Name}, nil
 	}
-	snapshot := entry.runtime.Snapshot()
+	snapshot := runtime.Snapshot()
 	detail := RuntimeDetail{
 		ClusterID: cluster.ID,
 		Name:      cluster.Name,
@@ -190,8 +326,8 @@ func (e *Engine) RuntimeDetail(ctx context.Context, clusterID string) (RuntimeDe
 		JobName:   snapshot.Job.Name,
 		Snapshot:  snapshot,
 	}
-	if entry.err != nil && detail.Error == "" {
-		detail.Error = entry.err.Error()
+	if detail.Error == "" {
+		detail.Error = lastErr
 	}
 	for _, node := range snapshot.Job.Nodes {
 		detail.Nodes = append(detail.Nodes, RuntimeNodeDetail{
@@ -309,16 +445,23 @@ func dorisSinkFactory(cluster ClusterConfig, rule Rule) streamlet.Sink {
 	if rule.writeMode() == "direct" {
 		encode = EncodeDirectDorisRecord
 	}
+	// FlushInterval was already validated, so a parse failure here can only mean an
+	// empty value: fall through to the connector default rather than failing a job
+	// build over a tuning knob.
+	flushInterval, _ := time.ParseDuration(cluster.DorisFlushInterval)
 	return doris.NewSink("doris", &doris.SinkConfig{
-		FEURL:       cluster.DorisFEURL,
-		Database:    cluster.DorisDatabase,
-		Table:       cluster.DorisTable,
-		User:        cluster.DorisUser,
-		Password:    cluster.DorisPassword,
-		Format:      cluster.DorisFormat,
-		Columns:     cluster.DorisColumns,
-		LabelPrefix: "streamlet-" + cluster.ID + "-" + rule.ID,
-		Encode:      encode,
+		FEURL:         cluster.DorisFEURL,
+		Database:      cluster.DorisDatabase,
+		Table:         cluster.DorisTable,
+		User:          cluster.DorisUser,
+		Password:      cluster.DorisPassword,
+		Format:        cluster.DorisFormat,
+		Columns:       cluster.DorisColumns,
+		LabelPrefix:   "streamlet-" + cluster.ID + "-" + rule.ID,
+		Encode:        encode,
+		BatchSize:     cluster.DorisBatchSize,
+		FlushInterval: flushInterval,
+		MaxRetries:    cluster.DorisMaxRetries,
 	})
 }
 
