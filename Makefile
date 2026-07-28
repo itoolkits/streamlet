@@ -11,7 +11,7 @@ build:
 vet:
 	$(GO) vet $(PKGS)
 
-# Plain test mode is for a quick loop; `make race` is what CI gates on.
+# Plain test mode is for a quick loop; `make race` is the one to run before a push.
 test:
 	$(GO) test -count=1 $(PKGS)
 

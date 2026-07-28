@@ -1,6 +1,6 @@
 # golangci-lint configuration. The set is deliberately small: every enabled
-# linter must be actionable on this codebase today, so a red CI always means a
-# real problem.
+# linter must be actionable on this codebase today, so a reported issue always
+# means a real problem.
 run:
   timeout: 5m
   tests: true
