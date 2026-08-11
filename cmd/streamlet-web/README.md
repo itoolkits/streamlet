@@ -27,7 +27,7 @@ go run ./cmd/streamlet-web \
 每个写接口都会直接操作真实的 Kafka consumer 和 Doris 写入，所以：
 
 - 默认监听 `127.0.0.1:8080`。绑定到非回环地址时**必须**提供 `-auth-token`，否则启动即拒绝。
-- 带 token 时，除页面本身（`GET /`）外的所有请求都需要 `Authorization: Bearer <token>`。页面会在收到 401 后提示输入，token 只存在 `sessionStorage` 里。
+- 带 token 时，除页面本身（`GET /`）和运维探针（`GET /healthz`、`GET /readyz`、`GET /metrics`）外的所有请求都需要 `Authorization: Bearer <token>`。页面会在收到 401 后提示输入，token 只存在 `sessionStorage` 里。
 - 非 GET 请求会校验 `Sec-Fetch-Site` / `Origin`：跨站请求返回 403。可用 `-trusted-origins` 放行反向代理域名。
 - `POST`/`PUT`/`PATCH` 必须是 `application/json`（HTML 表单发不出这个类型），请求体上限 256 KiB。
 - Doris 密码只写不读：接口永不返回密码，只返回 `dorisPasswordSet`；提交时留空表示保持原值。
@@ -40,6 +40,14 @@ go run ./cmd/streamlet-web \
 - `500`：服务端故障（如 MySQL 不可用），响应固定为 `internal error`，真实原因只写日志，避免把 DSN、主机名泄露给调用方。
 
 保存集群或规则时，如果配置已落库但运行中的集群重启失败，接口仍返回 `200`/`201`，并在响应里附带 `restartError`，页面会提示“运行中的集群未重启”。这样配置状态和运行状态不会被静默地混为一谈。
+
+## 运维接口
+
+- `GET /healthz`：只表示 HTTP 进程存活，正常返回 `200 ok`。
+- `GET /readyz`：表示服务可以接流量。MySQL 模式下会执行 `PingContext`，内存模式下会检查引擎未关闭；失败时返回 `503`。
+- `GET /metrics`：以 Prometheus 文本格式导出当前进程内所有运行中 runtime snapshot 的指标。
+
+这些接口在配置 bearer token 时仍然公开，便于 Kubernetes、负载均衡和 Prometheus 直接探测。业务 API 仍然受 token 和 origin 检查保护。
 
 ## 配置项
 
@@ -56,16 +64,41 @@ go run ./cmd/streamlet-web \
 - `STREAMLET_WEB_WORKER_ADDR`：worker HTTP 地址。
 - `STREAMLET_WEB_WORKER_RPC_ADDR`：worker RPC 地址。
 
+## 容器部署
+
+根目录提供了多阶段 `Dockerfile`，只构建 `cmd/streamlet-web`，运行阶段使用非 root 用户：
+
+```bash
+docker build -t streamlet-web:local .
+docker run --rm -p 8080:8080 \
+  -e STREAMLET_WEB_HTTP=0.0.0.0:8080 \
+  -e STREAMLET_WEB_AUTH_TOKEN="$STREAMLET_WEB_AUTH_TOKEN" \
+  -e STREAMLET_WEB_MYSQL_DSN='user:pass@tcp(mysql:3306)/streamlet?parseTime=true' \
+  streamlet-web:local
+```
+
+本地联调可以直接使用根目录的 `docker-compose.yml` 启动 `streamlet-web + MySQL`：
+
+```bash
+STREAMLET_WEB_AUTH_TOKEN="$(openssl rand -hex 32)" docker compose up --build
+```
+
+compose 示例里的默认 token 和 MySQL 密码只用于本地联调，生产环境必须替换为外部注入的密钥，并把 MySQL 数据目录挂到受管存储。
+
 ## 页面交互
 
-运行态区域每一行都支持“详情”和“快照”两个入口：
+页面采用运维控制台布局：左侧菜单负责切换功能，顶部展示刷新、token 和新增入口，主体区域以表格列表为主。
 
-- “详情”会拉取 `/api/clusters/{id}/runtime/detail`，展示节点状态、队列深度、错误计数和连线信息。
-- “快照”会展示原始 Runtime Snapshot JSON，便于排查底层结构。
+- `总览`：展示集群总数、启用规则、运行集群、节点错误和运行摘要。
+- `集群管理`：管理当前数据处理服务的进程集群。多个进程组成一个集群，协同消费 topic 中的 service 数据，并按 key 分组和聚合；页面支持按名称、ID、topic、Doris 目标查询，支持新增、编辑、删除、启动、停止、重启和查看运行详情。
+- `规则管理`：规则依托在集群上，用于处理 topic 中的 service 指标数据；页面支持按名称、ID、service、metric 查询，支持按集群和启用状态筛选，并支持新增、编辑、删除。
+- `运行态`：支持查询、刷新、按状态筛选、按错误/名称/流量排序，并支持“详情”和“快照”两个入口。
+
+“详情”会拉取 `/api/clusters/{id}/runtime/detail`，展示节点状态、队列深度、错误计数和连线信息；“快照”会展示原始 Runtime Snapshot JSON，便于排查底层结构。
 
 ## 数据流
 
-一个集群配置定义 Kafka 输入和 Doris 输出目标。该集群下启用的规则会被编译成 Streamlet Job。
+一个集群配置描述当前数据处理服务的一组进程实例、协同消费范围和结果写入参数。该集群下启用的规则会被编译成 Streamlet Job，用于处理 topic 中匹配的 service 数据。
 
 规则支持两种写入模式：
 

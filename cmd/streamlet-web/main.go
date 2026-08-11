@@ -18,6 +18,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/itoolkits/streamlet/cluster"
 	clustermysql "github.com/itoolkits/streamlet/cluster/mysql"
+	prommetrics "github.com/itoolkits/streamlet/metrics/prometheus"
 )
 
 type config struct {
@@ -61,11 +62,23 @@ func main() {
 	if err := requireAuthOffLoopback(cfg); err != nil {
 		log.Fatal(err)
 	}
-	app := NewApp(repo, engine, WithSecurity(SecurityOptions{
-		AuthToken:      cfg.AuthToken,
-		TrustedOrigins: splitList(cfg.TrustedOrigins),
-		Logger:         log.Default(),
-	}))
+	app := NewApp(repo, engine,
+		WithSecurity(SecurityOptions{
+			AuthToken:      cfg.AuthToken,
+			TrustedOrigins: splitList(cfg.TrustedOrigins),
+			Logger:         log.Default(),
+		}),
+		WithReadinessCheck(func(ctx context.Context) error {
+			if db != nil {
+				return db.PingContext(ctx)
+			}
+			if engine != nil && engine.isClosed() {
+				return ErrEngineClosed
+			}
+			return nil
+		}),
+		WithMetricsHandler(prommetrics.NewMultiHandler(engine)),
+	)
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           app.Routes(),

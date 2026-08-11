@@ -49,9 +49,52 @@ type WindowProcessor struct {
 	// pure overhead on the hot path.
 	invalid error
 
+	shards []windowShard
+}
+
+type windowShard struct {
 	mu      sync.Mutex
 	buckets map[windowBucketKey]*windowStateBucket
 	evicted uint64
+}
+
+const defaultWindowStateShards = 64
+
+func newWindowShards(count int) []windowShard {
+	if count <= 0 {
+		count = 1
+	}
+	shards := make([]windowShard, count)
+	for i := range shards {
+		shards[i].buckets = make(map[windowBucketKey]*windowStateBucket)
+	}
+	return shards
+}
+
+func (w *WindowProcessor) shardForKey(key string) *windowShard {
+	if len(w.shards) == 0 {
+		w.shards = newWindowShards(1)
+	}
+	idx := int(hashString(key) % uint64(len(w.shards)))
+	return &w.shards[idx]
+}
+
+func (w *WindowProcessor) maxBucketsPerShard() int {
+	if w.maxBuckets <= 0 {
+		return 0
+	}
+	shards := len(w.shards)
+	if shards <= 1 {
+		return w.maxBuckets
+	}
+	cap := w.maxBuckets / shards
+	if w.maxBuckets%shards != 0 {
+		cap++
+	}
+	if cap < 1 {
+		return 1
+	}
+	return cap
 }
 
 // windowBucketKey identifies one open window. It used to be a fmt.Sprintf of the
@@ -80,7 +123,7 @@ func NewSlidingWindow(name string, size, slide, delay time.Duration, agg WindowA
 		delay:      delay,
 		agg:        agg,
 		maxBuckets: DefaultWindowMaxBuckets,
-		buckets:    make(map[windowBucketKey]*windowStateBucket),
+		shards:     newWindowShards(defaultWindowStateShards),
 	}
 	for _, opt := range opts {
 		opt(w)
@@ -151,11 +194,14 @@ func (w *WindowProcessor) Process(ctx context.Context, record Record, emit func(
 }
 
 func (w *WindowProcessor) Snapshot() []WindowState {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	states := make([]WindowState, 0, len(w.buckets))
-	for _, bucket := range w.buckets {
-		states = append(states, bucket.snapshot())
+	states := make([]WindowState, 0)
+	for i := range w.shards {
+		shard := &w.shards[i]
+		shard.mu.Lock()
+		for _, bucket := range shard.buckets {
+			states = append(states, bucket.snapshot())
+		}
+		shard.mu.Unlock()
 	}
 	sortWindowStates(states)
 	return states
@@ -165,9 +211,14 @@ func (w *WindowProcessor) Snapshot() []WindowState {
 // cap was reached. A non-zero count means the input is missing watermarks or the
 // cap is too low for its key cardinality.
 func (w *WindowProcessor) EvictedWindows() uint64 {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.evicted
+	var total uint64
+	for i := range w.shards {
+		shard := &w.shards[i]
+		shard.mu.Lock()
+		total += shard.evicted
+		shard.mu.Unlock()
+	}
+	return total
 }
 
 func (w *WindowProcessor) add(record Record) []WindowState {
@@ -185,36 +236,38 @@ func (w *WindowProcessor) add(record Record) []WindowState {
 	// per bucket copied the Meta map size/slide times for the same record; the
 	// buckets only ever read it.
 	stored := record.Clone()
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	shard := w.shardForKey(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
 	// Walk the window starts directly instead of building and sorting a slice per
 	// record: they come out in descending order and the bucket map does not care.
 	for start := ts.Truncate(w.slide); start.Add(w.size).After(ts); start = start.Add(-w.slide) {
 		id := windowBucketKey{key: key, start: start.UnixNano()}
-		bucket := w.buckets[id]
+		bucket := shard.buckets[id]
 		if bucket == nil {
 			bucket = &windowStateBucket{key: key, start: start, end: start.Add(w.size)}
-			w.buckets[id] = bucket
+			shard.buckets[id] = bucket
 		}
 		bucket.records = append(bucket.records, stored)
 	}
-	return w.evictOverflowLocked()
+	return w.evictOverflowLocked(shard)
 }
 
 // evictOverflowLocked releases the oldest windows once the cap is exceeded. It
 // trims to a slack below the cap rather than exactly to it, so the O(n log n)
 // selection is amortised over many records instead of running on every one past
 // the limit.
-func (w *WindowProcessor) evictOverflowLocked() []WindowState {
-	if w.maxBuckets <= 0 || len(w.buckets) <= w.maxBuckets {
+func (w *WindowProcessor) evictOverflowLocked(shard *windowShard) []WindowState {
+	cap := w.maxBucketsPerShard()
+	if cap <= 0 || len(shard.buckets) <= cap {
 		return nil
 	}
-	target := w.maxBuckets - w.maxBuckets/16
+	target := cap - cap/16
 	if target < 1 {
 		target = 1
 	}
-	ordered := make([]windowBucketKey, 0, len(w.buckets))
-	for id := range w.buckets {
+	ordered := make([]windowBucketKey, 0, len(shard.buckets))
+	for id := range shard.buckets {
 		ordered = append(ordered, id)
 	}
 	slices.SortFunc(ordered, func(a, b windowBucketKey) int {
@@ -228,9 +281,9 @@ func (w *WindowProcessor) evictOverflowLocked() []WindowState {
 	})
 	ready := make([]WindowState, 0, len(ordered)-target)
 	for _, id := range ordered[:len(ordered)-target] {
-		ready = append(ready, w.buckets[id].take())
-		delete(w.buckets, id)
-		w.evicted++
+		ready = append(ready, shard.buckets[id].take())
+		delete(shard.buckets, id)
+		shard.evicted++
 	}
 	return ready
 }
@@ -241,15 +294,18 @@ func (w *WindowProcessor) flush(ctx context.Context, watermark time.Time, emit f
 	}
 
 	ready := make([]WindowState, 0)
-	w.mu.Lock()
-	for key, bucket := range w.buckets {
-		triggerAt := bucket.end.Add(w.delay)
-		if !triggerAt.After(watermark) {
-			ready = append(ready, bucket.take())
-			delete(w.buckets, key)
+	for i := range w.shards {
+		shard := &w.shards[i]
+		shard.mu.Lock()
+		for key, bucket := range shard.buckets {
+			triggerAt := bucket.end.Add(w.delay)
+			if !triggerAt.After(watermark) {
+				ready = append(ready, bucket.take())
+				delete(shard.buckets, key)
+			}
 		}
+		shard.mu.Unlock()
 	}
-	w.mu.Unlock()
 	return w.emitStates(ctx, ready, emit)
 }
 

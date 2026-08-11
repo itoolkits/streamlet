@@ -23,7 +23,7 @@ func JoinLatest[L, R, O any](name string, fn JoinFunc[L, R, O]) Processor {
 }
 
 func JoinLatestSides[L, R, O any](name, leftSide, rightSide string, fn JoinFunc[L, R, O]) Processor {
-	state := &latestJoinState[L, R]{left: make(map[string]Record), right: make(map[string]Record)}
+	state := newLatestJoinState[L, R](defaultLatestJoinStateShards)
 	return NewProcessor(name, func(ctx context.Context, record Record, emit func(Record) error) error {
 		if record.Kind != KindData {
 			return emit(record)
@@ -42,21 +42,22 @@ func JoinLatestSides[L, R, O any](name, leftSide, rightSide string, fn JoinFunc[
 		var left Record
 		var right Record
 		var ready bool
-		state.mu.Lock()
+		shard := state.shard(record.Key)
+		shard.mu.Lock()
 		switch side {
 		case leftSide:
-			state.left[record.Key] = record.Clone()
-			left = state.left[record.Key]
-			right, ready = state.right[record.Key]
+			left = record.Clone()
+			shard.left[record.Key] = left
+			right, ready = shard.right[record.Key]
 		case rightSide:
-			state.right[record.Key] = record.Clone()
-			right = state.right[record.Key]
-			left, ready = state.left[record.Key]
+			right = record.Clone()
+			shard.right[record.Key] = right
+			left, ready = shard.left[record.Key]
 		default:
-			state.mu.Unlock()
+			shard.mu.Unlock()
 			return nil
 		}
-		state.mu.Unlock()
+		shard.mu.Unlock()
 		if !ready {
 			return nil
 		}
@@ -77,10 +78,36 @@ func JoinLatestSides[L, R, O any](name, leftSide, rightSide string, fn JoinFunc[
 	})
 }
 
-type latestJoinState[L, R any] struct {
+type latestJoinShard struct {
 	mu    sync.Mutex
 	left  map[string]Record
 	right map[string]Record
+}
+
+type latestJoinState[L, R any] struct {
+	shards []latestJoinShard
+}
+
+const defaultLatestJoinStateShards = 64
+
+func newLatestJoinState[L, R any](count int) *latestJoinState[L, R] {
+	if count <= 0 {
+		count = 1
+	}
+	state := &latestJoinState[L, R]{shards: make([]latestJoinShard, count)}
+	for i := range state.shards {
+		state.shards[i].left = make(map[string]Record)
+		state.shards[i].right = make(map[string]Record)
+	}
+	return state
+}
+
+func (s *latestJoinState[L, R]) shard(key string) *latestJoinShard {
+	if len(s.shards) == 0 {
+		s.shards = newLatestJoinState[L, R](1).shards
+	}
+	idx := int(hashString(key) % uint64(len(s.shards)))
+	return &s.shards[idx]
 }
 
 func maxTimestamp(left, right time.Time) time.Time {

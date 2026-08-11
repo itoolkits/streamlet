@@ -12,6 +12,10 @@ go get github.com/itoolkits/streamlet
 
 当前模块声明 Go 版本为 `1.24`。
 
+## Streamlet Web
+
+仓库包含一个可运行的管理台服务 `cmd/streamlet-web`，提供规则管理、运行控制、健康检查、就绪检查和 Prometheus 指标。生产运行、容器镜像和 docker compose 示例见 [cmd/streamlet-web/README.md](cmd/streamlet-web/README.md)。
+
 ## 核心概念
 
 ### Record

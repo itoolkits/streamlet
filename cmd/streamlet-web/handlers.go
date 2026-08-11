@@ -12,16 +12,21 @@ import (
 )
 
 type App struct {
-	repo     Repository
-	engine   *Engine
-	tpl      *template.Template
-	security SecurityOptions
+	repo           Repository
+	engine         *Engine
+	tpl            *template.Template
+	security       SecurityOptions
+	readinessCheck ReadinessCheck
+	metricsHandler http.Handler
 }
 
 func NewApp(repo Repository, engine *Engine, opts ...AppOption) *App {
 	app := &App{repo: repo, engine: engine, tpl: template.Must(template.New("index").Parse(indexHTML))}
 	for _, opt := range opts {
 		opt(app)
+	}
+	if app.readinessCheck == nil {
+		app.readinessCheck = func(context.Context) error { return nil }
 	}
 	return app
 }
@@ -34,6 +39,9 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("/api/rules", a.handleRules)
 	mux.HandleFunc("/api/rules/", a.handleRule)
 	mux.HandleFunc("/api/runtime", a.handleRuntime)
+	mux.HandleFunc("/healthz", a.handleHealth)
+	mux.HandleFunc("/readyz", a.handleReady)
+	mux.HandleFunc("/metrics", a.handleMetrics)
 	return a.secure(mux)
 }
 

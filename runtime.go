@@ -162,6 +162,23 @@ func controlIndex(control bool) int {
 	return 0
 }
 
+type routedRecord struct {
+	record     Record
+	controlSeq uint64
+}
+
+type nodeShard struct {
+	inbox chan routedRecord
+	in    atomic.Uint64
+	out   atomic.Uint64
+	depth atomic.Int64
+}
+
+type controlArrival struct {
+	record Record
+	seen   int
+}
+
 type nodeRuntime struct {
 	node          Node
 	state         atomic.Int32
@@ -171,9 +188,12 @@ type nodeRuntime struct {
 	errors        atomic.Uint64
 	depth         atomic.Int64
 	lastErr       atomic.Value
-	inbox         chan Record
-	inboxMu       sync.RWMutex
-	closed        bool
+	shards        []nodeShard
+	closed        atomic.Bool
+	inFlightSends atomic.Int64
+	controlSeq    atomic.Uint64
+	controlMu     sync.Mutex
+	controls      map[uint64]*controlArrival
 }
 
 type dispatcher struct {
@@ -372,10 +392,11 @@ func (r *Runtime) Snapshot() RuntimeSnapshot {
 		for i := range snapshot.Job.Nodes {
 			name := snapshot.Job.Nodes[i].Name
 			if nr, ok := r.nodes[name]; ok {
-				snapshot.Job.Nodes[i].In = nr.in.Load()
-				snapshot.Job.Nodes[i].Out = nr.out.Load()
+				in, out, depth := nr.counters()
+				snapshot.Job.Nodes[i].In = in
+				snapshot.Job.Nodes[i].Out = out
 				snapshot.Job.Nodes[i].Errors = nr.errors.Load()
-				snapshot.Job.Nodes[i].QueueDepth = int(nr.depth.Load())
+				snapshot.Job.Nodes[i].QueueDepth = int(depth)
 				snapshot.Job.Nodes[i].State = nr.stateString()
 				if v := nr.lastError(); v != "" {
 					snapshot.Job.Nodes[i].LastError = v
@@ -464,15 +485,19 @@ func (r *Runtime) run(ctx context.Context, handle *Handle) {
 				r.closeOutputs(name)
 			}(name, node)
 		default:
+			shardCount := node.node.Parallelism
+			if shardCount <= 0 {
+				shardCount = 1
+			}
 			var localWG sync.WaitGroup
-			localWG.Add(node.node.Parallelism)
-			for i := 0; i < node.node.Parallelism; i++ {
+			localWG.Add(shardCount)
+			for shard := 0; shard < shardCount; shard++ {
 				wg.Add(1)
-				go func(name string, nr *nodeRuntime) {
+				go func(name string, nr *nodeRuntime, shard int) {
 					defer wg.Done()
 					defer localWG.Done()
-					r.runConsumer(ctx, name, nr, fail)
-				}(name, node)
+					r.runConsumer(ctx, name, nr, shard, fail)
+				}(name, node, shard)
 			}
 			wg.Add(1)
 			go func(name string, nr *nodeRuntime, localWG *sync.WaitGroup) {
@@ -523,8 +548,15 @@ func (r *Runtime) build() error {
 			nodes[node.Name].lastErr.Store("")
 			continue
 		}
-		inbox := make(chan Record, node.QueueSize)
-		nr := &nodeRuntime{node: node, inbox: inbox}
+		shardCount := node.Parallelism
+		if shardCount <= 0 {
+			shardCount = 1
+		}
+		shards := make([]nodeShard, shardCount)
+		for i := range shards {
+			shards[i].inbox = make(chan routedRecord, node.QueueSize)
+		}
+		nr := &nodeRuntime{node: node, shards: shards, controls: make(map[uint64]*controlArrival)}
 		nr.state.Store(int32(0))
 		nr.pendingInputs.Store(int32(incoming[node.Name]))
 		nr.lastErr.Store("")
@@ -569,13 +601,16 @@ func (r *Runtime) runSource(ctx context.Context, name string, nr *nodeRuntime, f
 	r.setState(nr, StateStopped)
 }
 
-func (r *Runtime) runConsumer(ctx context.Context, name string, nr *nodeRuntime, fail func(error)) {
+func (r *Runtime) runConsumer(ctx context.Context, name string, nr *nodeRuntime, shard int, fail func(error)) {
 	r.setState(nr, StateRunning)
 	defer func() {
 		if nr.state.Load() != int32(stateFailed) {
 			r.setState(nr, StateStopped)
 		}
 	}()
+	if shard < 0 || shard >= len(nr.shards) {
+		return
+	}
 
 	impl := r.consumer(name)
 	if impl == nil {
@@ -594,32 +629,40 @@ func (r *Runtime) runConsumer(ctx context.Context, name string, nr *nodeRuntime,
 		r.failNode(nr, err)
 		return false
 	}
+	nodeShard := &nr.shards[shard]
+	inbox := nodeShard.inbox
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case record, ok := <-nr.inbox:
+		case item, ok := <-inbox:
 			if !ok {
 				return
 			}
-			nr.depth.Add(-1)
-			nr.in.Add(1)
-			if record.Kind == KindBarrier {
-				if !handle(r.handleBarrier(ctx, name, record)) {
+			nodeShard.depth.Add(-1)
+			record := item.record
+			if record.IsControl() {
+				ready, control := nr.controlReady(item)
+				if !ready {
+					continue
+				}
+				nodeShard.in.Add(1)
+				if control.Kind == KindBarrier {
+					if !handle(r.handleBarrier(ctx, name, control)) {
+						return
+					}
+					continue
+				}
+				if !handle(r.consume(ctx, name, impl, control)) {
 					return
 				}
 				continue
 			}
-			if record.Kind == KindWatermark {
-				if !handle(r.consume(ctx, name, impl, record)) {
-					return
-				}
-				continue
-			}
+			nodeShard.in.Add(1)
 			if !handle(r.consume(ctx, name, impl, record)) {
 				return
 			}
-			nr.out.Add(1)
+			nodeShard.out.Add(1)
 		}
 	}
 }
@@ -829,28 +872,29 @@ func (d *dispatcher) count(idx int, control bool) func(routeResult) {
 	return func(result routeResult) { counters[result].Add(1) }
 }
 
-func (r *Runtime) send(ctx context.Context, _ string, to string, record Record) error {
-	r.mu.RLock()
+func (r *Runtime) send(ctx context.Context, from string, to string, record Record) error {
 	target := r.nodes[to]
-	r.mu.RUnlock()
 	if target == nil {
 		return fmt.Errorf("streamlet: target %q not found", to)
 	}
-	if target.inbox == nil {
+	if len(target.shards) == 0 {
 		return fmt.Errorf("streamlet: target %q cannot receive records", to)
 	}
-	target.inboxMu.RLock()
-	defer target.inboxMu.RUnlock()
-	if target.closed {
+	if !target.beginSend() {
 		return fmt.Errorf("streamlet: target %q is closed", to)
 	}
-	select {
-	case <-ctx.Done():
-		return context.Cause(ctx)
-	case target.inbox <- record:
-		target.depth.Add(1)
+	defer target.endSend()
+	if record.IsControl() {
+		seq := target.controlSeq.Add(1)
+		for i := range target.shards {
+			if err := target.sendToShard(ctx, i, routedRecord{record: record.Clone(), controlSeq: seq}); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
+	shard := target.pickShard(r.shardHashKey(from), record)
+	return target.sendToShard(ctx, shard, routedRecord{record: record})
 }
 
 func (r *Runtime) closeOutputs(from string) {
@@ -863,16 +907,104 @@ func (r *Runtime) closeSingleOutput(from string) error {
 		return nil
 	}
 	for _, target := range d.targets {
-		if nr := r.nodes[target]; nr != nil && nr.inbox != nil && nr.pendingInputs.Add(-1) == 0 {
-			nr.inboxMu.Lock()
-			if !nr.closed {
-				nr.closed = true
-				close(nr.inbox)
+		if nr := r.nodes[target]; nr != nil && len(nr.shards) > 0 && nr.pendingInputs.Add(-1) == 0 {
+			if nr.closed.CompareAndSwap(false, true) {
+				nr.waitSendsDrained()
+				for i := range nr.shards {
+					close(nr.shards[i].inbox)
+				}
 			}
-			nr.inboxMu.Unlock()
 		}
 	}
 	return nil
+}
+
+func (nr *nodeRuntime) counters() (uint64, uint64, int64) {
+	in := nr.in.Load()
+	out := nr.out.Load()
+	depth := nr.depth.Load()
+	for i := range nr.shards {
+		shard := &nr.shards[i]
+		in += shard.in.Load()
+		out += shard.out.Load()
+		depth += shard.depth.Load()
+	}
+	return in, out, depth
+}
+
+func (nr *nodeRuntime) beginSend() bool {
+	if nr.closed.Load() {
+		return false
+	}
+	nr.inFlightSends.Add(1)
+	if nr.closed.Load() {
+		nr.inFlightSends.Add(-1)
+		return false
+	}
+	return true
+}
+
+func (nr *nodeRuntime) endSend() {
+	nr.inFlightSends.Add(-1)
+}
+
+func (nr *nodeRuntime) waitSendsDrained() {
+	for nr.inFlightSends.Load() != 0 {
+		time.Sleep(time.Microsecond)
+	}
+}
+
+func (nr *nodeRuntime) sendToShard(ctx context.Context, shard int, item routedRecord) error {
+	if shard < 0 || shard >= len(nr.shards) {
+		return fmt.Errorf("streamlet: node %q shard %d out of range", nr.node.Name, shard)
+	}
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case nr.shards[shard].inbox <- item:
+		nr.shards[shard].depth.Add(1)
+		return nil
+	}
+}
+
+func (nr *nodeRuntime) pickShard(hashKey string, record Record) int {
+	if len(nr.shards) <= 1 {
+		return 0
+	}
+	key := dispatchKey(record, hashKey)
+	if key == "" {
+		key = record.Key
+	}
+	if key == "" {
+		key = valueKey(record.Value)
+	}
+	return int(hashString(key) % uint64(len(nr.shards)))
+}
+
+func (r *Runtime) shardHashKey(from string) string {
+	if d := r.dispatchers[from]; d != nil {
+		return d.hashKey
+	}
+	return ""
+}
+
+func (nr *nodeRuntime) controlReady(item routedRecord) (bool, Record) {
+	if len(nr.shards) <= 1 {
+		return true, item.record
+	}
+	nr.controlMu.Lock()
+	defer nr.controlMu.Unlock()
+	arrival := nr.controls[item.controlSeq]
+	if arrival == nil {
+		arrival = &controlArrival{record: item.record}
+		nr.controls[item.controlSeq] = arrival
+	}
+	arrival.seen++
+	if arrival.seen < len(nr.shards) {
+		return false, Record{}
+	}
+	delete(nr.controls, item.controlSeq)
+	return true, arrival.record
 }
 
 func (r *Runtime) finish() {

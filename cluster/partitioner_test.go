@@ -202,11 +202,11 @@ func TestHashStringMatchesFNV1a(t *testing.T) {
 	for _, value := range []string{"", "a", "user-1", "very long key with spaces", "中文"} {
 		h := fnv.New64a()
 		_, _ = h.Write([]byte(value))
-		if got := hashString(value); got != h.Sum64() {
-			t.Fatalf("hashString(%q) = %d, want %d", value, got, h.Sum64())
+		if got := HashString(value); got != h.Sum64() {
+			t.Fatalf("HashString(%q) = %d, want %d", value, got, h.Sum64())
 		}
-		if got := hashBytes([]byte(value)); got != h.Sum64() {
-			t.Fatalf("hashBytes(%q) = %d, want %d", value, got, h.Sum64())
+		if got := HashBytes([]byte(value)); got != h.Sum64() {
+			t.Fatalf("HashBytes(%q) = %d, want %d", value, got, h.Sum64())
 		}
 	}
 }

@@ -276,6 +276,22 @@ func (e *Engine) Snapshot(id string) (streamlet.RuntimeSnapshot, bool) {
 	return runtime.Snapshot(), true
 }
 
+func (e *Engine) Snapshots() []streamlet.RuntimeSnapshot {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if len(e.runtimes) == 0 {
+		return nil
+	}
+	snapshots := make([]streamlet.RuntimeSnapshot, 0, len(e.runtimes))
+	for _, entry := range e.runtimes {
+		if entry == nil || entry.runtime == nil {
+			continue
+		}
+		snapshots = append(snapshots, entry.runtime.Snapshot())
+	}
+	return snapshots
+}
+
 func (e *Engine) Summaries(ctx context.Context) ([]RuntimeSummary, error) {
 	clusters, err := e.repo.ListClusters(ctx)
 	if err != nil {

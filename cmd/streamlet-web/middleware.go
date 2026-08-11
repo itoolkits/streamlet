@@ -48,7 +48,7 @@ func (a *App) secure(next http.Handler) http.Handler {
 
 func (a *App) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a.security.AuthToken == "" || isDashboardShell(r) {
+		if a.security.AuthToken == "" || isPublicEndpoint(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -61,13 +61,6 @@ func (a *App) authenticate(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-// isDashboardShell reports whether the request is for the static page itself.
-// The shell holds no data — it exists to prompt for the token — so requiring the
-// token to fetch it would make the UI unusable. Every /api route stays guarded.
-func isDashboardShell(r *http.Request) bool {
-	return r.Method == http.MethodGet && r.URL.Path == "/"
 }
 
 // enforceOrigin is the CSRF guard. Cookies are not used, but a browser will

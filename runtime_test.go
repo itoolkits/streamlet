@@ -596,3 +596,112 @@ func BenchmarkValueKeyInt(b *testing.B) {
 		_ = hashString(valueKey(1234567))
 	}
 }
+
+func TestRuntimeSerializesSameKeyWithinParallelNode(t *testing.T) {
+	const keys = 16
+	const perKey = 8
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		for round := range perKey {
+			for key := range keys {
+				if err := emit(Data(fmt.Sprintf("key-%02d", key), round)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+
+	var mu sync.Mutex
+	active := make(map[string]bool)
+	owners := make(map[string]uint64)
+	seenConcurrent := false
+	processor := NewProcessor("keyed", func(ctx context.Context, record Record, emit func(Record) error) error {
+		mu.Lock()
+		if active[record.Key] {
+			seenConcurrent = true
+		}
+		active[record.Key] = true
+		owner := hashString(record.Key) % 8
+		if prev, ok := owners[record.Key]; ok && prev != owner {
+			t.Fatalf("key %q changed owner from %d to %d", record.Key, prev, owner)
+		}
+		owners[record.Key] = owner
+		mu.Unlock()
+
+		time.Sleep(time.Millisecond)
+
+		mu.Lock()
+		active[record.Key] = false
+		mu.Unlock()
+		return emit(record)
+	})
+	job := NewJob("keyed-local-shards").
+		AddSource("input", source).
+		AddProcessor("keyed", processor, WithParallelism(8)).
+		AddSink("discard", NewDiscardSink("discard"))
+	job.Connect("input", "keyed", WithEdgeMode(EdgeHash), WithHashKey("key"))
+	job.Connect("keyed", "discard")
+
+	if err := NewRuntime(job).Run(context.Background()); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if seenConcurrent {
+		t.Fatal("same key was processed concurrently inside one parallel node")
+	}
+	if len(owners) != keys {
+		t.Fatalf("owners = %d, want %d", len(owners), keys)
+	}
+}
+
+func TestRuntimeProcessesBroadcastWatermarkOncePerParallelNode(t *testing.T) {
+	watermark := Watermark(time.Unix(100, 0))
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		for key := range 16 {
+			if err := emit(DataAt(fmt.Sprintf("key-%02d", key), key, time.Unix(int64(key), 0))); err != nil {
+				return err
+			}
+		}
+		return emit(watermark)
+	})
+
+	var mu sync.Mutex
+	watermarks := 0
+	processor := NewProcessor("processor", func(ctx context.Context, record Record, emit func(Record) error) error {
+		if record.Kind == KindWatermark {
+			mu.Lock()
+			watermarks++
+			mu.Unlock()
+		}
+		return emit(record)
+	})
+	var output []Record
+	sink := NewSink("collect", func(ctx context.Context, record Record) error {
+		mu.Lock()
+		output = append(output, record.Clone())
+		mu.Unlock()
+		return nil
+	})
+	job := NewJob("parallel-watermark-once").
+		AddSource("input", source).
+		AddProcessor("processor", processor, WithParallelism(8)).
+		AddSink("collect", sink)
+	job.Connect("input", "processor", WithEdgeMode(EdgeHash), WithHashKey("key"))
+	job.Connect("processor", "collect")
+
+	if err := NewRuntime(job).Run(context.Background()); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if watermarks != 1 {
+		t.Fatalf("processor saw %d watermarks, want 1", watermarks)
+	}
+	if len(output) != 17 {
+		t.Fatalf("output records = %d, want 17", len(output))
+	}
+	if got := output[len(output)-1]; got.Kind != KindWatermark || !got.Timestamp.Equal(watermark.Timestamp) {
+		t.Fatalf("last output = %#v, want watermark %#v", got, watermark)
+	}
+}

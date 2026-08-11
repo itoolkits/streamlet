@@ -63,9 +63,36 @@ func Union(name string) Processor {
 
 type ReduceFunc[T any] func(current, next T) T
 
+type reduceShard[T any] struct {
+	mu     sync.Mutex
+	values map[string]T
+}
+
+type reduceState[T any] struct {
+	shards []reduceShard[T]
+}
+
+func newReduceState[T any](count int) *reduceState[T] {
+	if count <= 0 {
+		count = 1
+	}
+	state := &reduceState[T]{shards: make([]reduceShard[T], count)}
+	for i := range state.shards {
+		state.shards[i].values = make(map[string]T)
+	}
+	return state
+}
+
+func (s *reduceState[T]) shard(key string) *reduceShard[T] {
+	if len(s.shards) == 0 {
+		s.shards = newReduceState[T](1).shards
+	}
+	idx := int(hashString(key) % uint64(len(s.shards)))
+	return &s.shards[idx]
+}
+
 func ReduceValues[T any](name string, zero T, fn ReduceFunc[T]) Processor {
-	var mu sync.Mutex
-	state := make(map[string]T)
+	state := newReduceState[T](64)
 	return NewProcessor(name, func(ctx context.Context, record Record, emit func(Record) error) error {
 		if record.Kind != KindData {
 			return emit(record)
@@ -75,14 +102,15 @@ func ReduceValues[T any](name string, zero T, fn ReduceFunc[T]) Processor {
 			return nil
 		}
 		key := record.Key
-		mu.Lock()
-		current, ok := state[key]
+		shard := state.shard(key)
+		shard.mu.Lock()
+		current, ok := shard.values[key]
 		if !ok {
 			current = zero
 		}
 		next := fn(current, value)
-		state[key] = next
-		mu.Unlock()
+		shard.values[key] = next
+		shard.mu.Unlock()
 
 		out := record.Clone()
 		out.Value = next

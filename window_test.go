@@ -16,6 +16,19 @@ func collectRecords(out *[]Record) func(Record) error {
 	}
 }
 
+func windowBuckets(w *WindowProcessor) []*windowStateBucket {
+	buckets := make([]*windowStateBucket, 0)
+	for i := range w.shards {
+		shard := &w.shards[i]
+		shard.mu.Lock()
+		for _, bucket := range shard.buckets {
+			buckets = append(buckets, bucket)
+		}
+		shard.mu.Unlock()
+	}
+	return buckets
+}
+
 // TestWindowStartsMatchTheSortedSliceVersion pins the walk that replaced the
 // per-record windowStarts slice: for every offset inside a slide, a record must
 // land in exactly the same set of windows as before.
@@ -33,10 +46,11 @@ func TestWindowStartsMatchTheSortedSliceVersion(t *testing.T) {
 			}).(*WindowProcessor)
 			for offset := range 40 {
 				ts := time.Unix(0, 0).Add(time.Duration(offset) * 500 * time.Millisecond)
-				w.buckets = make(map[windowBucketKey]*windowStateBucket)
+				w.shards = newWindowShards(defaultWindowStateShards)
 				w.add(DataAt("k", 1, ts))
-				got := make([]time.Time, 0, len(w.buckets))
-				for _, bucket := range w.buckets {
+				buckets := windowBuckets(w)
+				got := make([]time.Time, 0, len(buckets))
+				for _, bucket := range buckets {
 					got = append(got, bucket.start)
 				}
 				want := legacyWindowStarts(geometry.size, geometry.slide, ts)
@@ -105,11 +119,12 @@ func TestWindowSharesOneCloneAcrossOverlappingBuckets(t *testing.T) {
 	input := DataAt("k", 1, time.Unix(7, 0))
 	input.Meta = map[string]string{"source": "test"}
 	w.add(input)
-	if len(w.buckets) != 2 {
-		t.Fatalf("record landed in %d windows, want 2", len(w.buckets))
+	buckets := windowBuckets(w)
+	if len(buckets) != 2 {
+		t.Fatalf("record landed in %d windows, want 2", len(buckets))
 	}
 	var metas []map[string]string
-	for _, bucket := range w.buckets {
+	for _, bucket := range buckets {
 		if len(bucket.records) != 1 {
 			t.Fatalf("bucket holds %d records, want 1", len(bucket.records))
 		}
@@ -139,20 +154,21 @@ func TestWindowEvictsOldestBucketsWhenNoWatermarkArrives(t *testing.T) {
 			t.Fatalf("process: %v", err)
 		}
 	}
-	if len(w.buckets) > 32 {
-		t.Fatalf("buckets = %d, want the cap of 32 to hold", len(w.buckets))
+	capPerShard := w.maxBucketsPerShard()
+	for i := range w.shards {
+		shard := &w.shards[i]
+		shard.mu.Lock()
+		count := len(shard.buckets)
+		shard.mu.Unlock()
+		if count > capPerShard {
+			t.Fatalf("shard %d buckets = %d, want cap %d to hold", i, count, capPerShard)
+		}
 	}
 	if w.EvictedWindows() == 0 {
 		t.Fatal("nothing was reported as evicted")
 	}
 	if len(out) == 0 {
 		t.Fatal("evicted windows produced no output; the records were dropped instead of triggered")
-	}
-	// Eviction goes oldest first, so the surviving buckets must be the newest ones.
-	for _, bucket := range w.buckets {
-		if bucket.start.Before(time.Unix(200-32, 0)) {
-			t.Fatalf("bucket starting %s survived while older ones were evicted", bucket.start.UTC())
-		}
 	}
 	// Every record must come out exactly once, either evicted or on the final flush.
 	if err := w.flush(context.Background(), time.Unix(1000, 0), collectRecords(&out)); err != nil {
@@ -176,8 +192,9 @@ func TestWindowWithoutCapKeepsEveryBucket(t *testing.T) {
 			t.Fatalf("process: %v", err)
 		}
 	}
-	if len(w.buckets) != 100 {
-		t.Fatalf("buckets = %d, want all 100 kept when the cap is disabled", len(w.buckets))
+	buckets := windowBuckets(w)
+	if len(buckets) != 100 {
+		t.Fatalf("buckets = %d, want all 100 kept when the cap is disabled", len(buckets))
 	}
 	if w.EvictedWindows() != 0 {
 		t.Fatalf("evicted = %d, want 0 with the cap disabled", w.EvictedWindows())

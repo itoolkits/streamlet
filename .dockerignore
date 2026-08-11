@@ -1,0 +1,12 @@
+.git
+.github
+.claude
+.DS_Store
+*.log
+*.tmp
+*.test
+coverage.out
+dist
+build
+bin
+vendor

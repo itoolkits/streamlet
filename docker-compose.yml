@@ -1,0 +1,36 @@
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: streamlet
+      MYSQL_USER: streamlet
+      MYSQL_PASSWORD: streamlet
+      MYSQL_ROOT_PASSWORD: streamlet-root
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-ustreamlet", "-pstreamlet"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - mysql-data:/var/lib/mysql
+
+  streamlet-web:
+    build: .
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      STREAMLET_WEB_HTTP: 0.0.0.0:8080
+      STREAMLET_WEB_AUTH_TOKEN: ${STREAMLET_WEB_AUTH_TOKEN:-change-me-before-production}
+      STREAMLET_WEB_MYSQL_DSN: streamlet:streamlet@tcp(mysql:3306)/streamlet?parseTime=true
+      STREAMLET_WEB_TABLE_PREFIX: streamlet_web
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+volumes:
+  mysql-data:

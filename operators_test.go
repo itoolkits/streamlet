@@ -2,7 +2,9 @@ package streamlet
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -94,6 +96,52 @@ func TestJoinLatestJoinsByKey(t *testing.T) {
 	got := out[0].Value.(KV[int, string])
 	if got.K != 10 || got.V != "right" {
 		t.Fatalf("join value = %#v, want 10/right", got)
+	}
+}
+
+func TestJoinLatestShardedStateHandlesConcurrentKeys(t *testing.T) {
+	join := JoinLatest("join", func(ctx context.Context, key string, left int, right int) (int, error) {
+		return left + right, nil
+	})
+
+	var mu sync.Mutex
+	out := make(map[string]int)
+	collector := func(record Record) error {
+		mu.Lock()
+		defer mu.Unlock()
+		out[record.Key] = record.Value.(int)
+		return nil
+	}
+
+	var wg sync.WaitGroup
+	for i := range 128 {
+		key := fmt.Sprintf("key-%03d", i)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := join.Process(context.Background(), WithJoinSide(Data(key, i), JoinLeftSide), collector); err != nil {
+				t.Errorf("left process: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := join.Process(context.Background(), WithJoinSide(Data(key, i*10), JoinRightSide), collector); err != nil {
+				t.Errorf("right process: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(out) != 128 {
+		t.Fatalf("joined keys = %d, want 128", len(out))
+	}
+	for i := range 128 {
+		key := fmt.Sprintf("key-%03d", i)
+		if got, want := out[key], i+i*10; got != want {
+			t.Fatalf("joined %s = %d, want %d", key, got, want)
+		}
 	}
 }
 
