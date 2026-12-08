@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -44,6 +45,76 @@ func TestMemoryCoordinatorHeartbeatRefreshesInstance(t *testing.T) {
 	}
 	if len(instances) != 1 || instances[0].ID != "a" {
 		t.Fatalf("instances = %#v, want refreshed a", instances)
+	}
+}
+
+// TestMemoryCoordinatorDeletesExpiredInstances pins K-6: filtering an expired
+// instance out of the list is not enough, because nothing else ever removes one
+// and the map would grow for the life of the process.
+func TestMemoryCoordinatorDeletesExpiredInstances(t *testing.T) {
+	now := time.Unix(100, 0)
+	coordinator := NewMemoryCoordinator(10 * time.Second)
+	coordinator.setClock(func() time.Time { return now })
+	for _, id := range []string{"a", "b", "c"} {
+		if err := coordinator.Register(context.Background(), ServiceInstance{ID: id, Service: "agg"}); err != nil {
+			t.Fatalf("register %s: %v", id, err)
+		}
+	}
+	now = now.Add(11 * time.Second)
+
+	if _, err := coordinator.Instances(context.Background(), "agg"); err != nil {
+		t.Fatalf("list instances: %v", err)
+	}
+	coordinator.mu.RLock()
+	remaining := len(coordinator.instances)
+	coordinator.mu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("registry holds %d instances, want the expired ones deleted", remaining)
+	}
+	// An expired instance is gone, so a heartbeat on it must say so rather than
+	// silently rewriting a corpse.
+	if err := coordinator.Heartbeat(context.Background(), "a"); !errors.Is(err, ErrNotRegistered) {
+		t.Fatalf("Heartbeat() = %v, want ErrNotRegistered after the entry was collected", err)
+	}
+}
+
+// TestMemoryCoordinatorOnlyDeletesExpiredInstancesOfTheLookup is the other half
+// of K-6: a lookup for one service must not collect another service's instances.
+func TestMemoryCoordinatorOnlyDeletesExpiredInstancesOfTheLookup(t *testing.T) {
+	now := time.Unix(100, 0)
+	coordinator := NewMemoryCoordinator(10 * time.Second)
+	coordinator.setClock(func() time.Time { return now })
+	if err := coordinator.Register(context.Background(), ServiceInstance{ID: "a", Service: "agg"}); err != nil {
+		t.Fatalf("register a: %v", err)
+	}
+	if err := coordinator.Register(context.Background(), ServiceInstance{ID: "b", Service: "sink"}); err != nil {
+		t.Fatalf("register b: %v", err)
+	}
+	now = now.Add(11 * time.Second)
+
+	if _, err := coordinator.Instances(context.Background(), "agg"); err != nil {
+		t.Fatalf("list instances: %v", err)
+	}
+	coordinator.mu.RLock()
+	remaining := len(coordinator.instances)
+	coordinator.mu.RUnlock()
+	// Both are expired, so both go; the point is that nothing live is dropped.
+	if remaining != 0 {
+		t.Fatalf("registry holds %d instances, want both expired entries deleted", remaining)
+	}
+
+	// A live instance in another service survives a lookup for this one.
+	if err := coordinator.Register(context.Background(), ServiceInstance{ID: "c", Service: "sink"}); err != nil {
+		t.Fatalf("register c: %v", err)
+	}
+	if _, err := coordinator.Instances(context.Background(), "agg"); err != nil {
+		t.Fatalf("list instances: %v", err)
+	}
+	coordinator.mu.RLock()
+	remaining = len(coordinator.instances)
+	coordinator.mu.RUnlock()
+	if remaining != 1 {
+		t.Fatalf("registry holds %d instances, want the live one kept", remaining)
 	}
 }
 

@@ -23,7 +23,16 @@ type SinkConfig struct {
 	Addr   string
 	Port   int
 	Encode func(streamlet.Record) ([]byte, error)
+	// DialRetryBackoff is how long the sink waits before dialing again after a
+	// failed dial. A resolve or dial failure used to be cached for the lifetime
+	// of the sink, so one transient DNS hiccup disabled it permanently.
+	// <=0 uses DefaultDialRetryBackoff.
+	DialRetryBackoff time.Duration
 }
+
+// DefaultDialRetryBackoff is how long a failed dial is remembered before the
+// sink tries again.
+const DefaultDialRetryBackoff = time.Second
 
 func NewSource(name string, cfg *SourceConfig) streamlet.Source {
 	if cfg == nil {
@@ -101,8 +110,19 @@ type Sink struct {
 	mu      sync.Mutex
 	conn    *net.UDPConn
 	dialErr error
-	closed  bool
+	// nextDial is when a failed dial may be retried. A successful conn is cached
+	// for the lifetime of the sink; only the failure gets an expiry.
+	nextDial time.Time
+	backoff  time.Duration
+	closed   bool
 }
+
+// Seams for the tests: neither a resolve failure nor a dial failure can be
+// provoked reliably through the real network stack.
+var (
+	resolveUDPAddr = net.ResolveUDPAddr
+	dialUDP        = net.DialUDP
+)
 
 func NewSink(name string, cfg *SinkConfig) *Sink {
 	if cfg == nil {
@@ -110,11 +130,26 @@ func NewSink(name string, cfg *SinkConfig) *Sink {
 	}
 	encode := cfg.Encode
 	if encode == nil {
-		encode = func(record streamlet.Record) ([]byte, error) {
-			return fmt.Append(nil, record.Value), nil
-		}
+		encode = defaultEncode
 	}
-	return &Sink{name: name, addr: resolveAddr(cfg.Addr, cfg.Port), encode: encode}
+	backoff := cfg.DialRetryBackoff
+	if backoff <= 0 {
+		backoff = DefaultDialRetryBackoff
+	}
+	return &Sink{name: name, addr: resolveAddr(cfg.Addr, cfg.Port), encode: encode, backoff: backoff}
+}
+
+// defaultEncode writes bytes as bytes. fmt.Append on a []byte produced its Go
+// literal ("[1 2 3]"), which is not what any receiver of a datagram wants.
+func defaultEncode(record streamlet.Record) ([]byte, error) {
+	switch value := record.Value.(type) {
+	case []byte:
+		return value, nil
+	case string:
+		return []byte(value), nil
+	default:
+		return fmt.Append(nil, record.Value), nil
+	}
 }
 
 func (s *Sink) Name() string { return s.name }
@@ -150,27 +185,31 @@ func (s *Sink) Close(context.Context) error {
 }
 
 // dial resolves and connects once. Doing it per record cost a resolve, a socket,
-// a connect and a close on every datagram — four syscalls to send one.
+// a connect and a close on every datagram — four syscalls to send one. A failed
+// dial is remembered only until nextDial, so the sink recovers on its own.
 func (s *Sink) dial() (*net.UDPConn, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, net.ErrClosed
 	}
-	if s.conn != nil || s.dialErr != nil {
-		return s.conn, s.dialErr
+	if s.conn != nil {
+		return s.conn, nil
 	}
-	udpAddr, err := net.ResolveUDPAddr("udp", s.addr)
+	if s.dialErr != nil && time.Now().Before(s.nextDial) {
+		return nil, s.dialErr
+	}
+	udpAddr, err := resolveUDPAddr("udp", s.addr)
 	if err != nil {
-		s.dialErr = err
+		s.dialErr, s.nextDial = err, time.Now().Add(s.backoff)
 		return nil, err
 	}
-	conn, err := net.DialUDP("udp", nil, udpAddr)
+	conn, err := dialUDP("udp", nil, udpAddr)
 	if err != nil {
-		s.dialErr = err
+		s.dialErr, s.nextDial = err, time.Now().Add(s.backoff)
 		return nil, err
 	}
-	s.conn = conn
+	s.conn, s.dialErr = conn, nil
 	return conn, nil
 }
 

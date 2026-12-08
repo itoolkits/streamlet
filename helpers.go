@@ -52,9 +52,9 @@ func MapValues[I, O any](name string, fn func(context.Context, I) (O, error)) Pr
 		if record.Kind != KindData {
 			return emit(record)
 		}
-		value, ok := record.Value.(I)
-		if !ok {
-			return nil
+		value, err := typedValue[I](name, record)
+		if err != nil {
+			return err
 		}
 		mapped, err := fn(ctx, value)
 		if err != nil {
@@ -71,9 +71,9 @@ func FilterValues[T any](name string, fn func(context.Context, T) (bool, error))
 		if record.Kind != KindData {
 			return emit(record)
 		}
-		value, ok := record.Value.(T)
-		if !ok {
-			return nil
+		value, err := typedValue[T](name, record)
+		if err != nil {
+			return err
 		}
 		keep, err := fn(ctx, value)
 		if err != nil {
@@ -91,9 +91,9 @@ func FlatMapValues[T any](name string, fn func(context.Context, T) ([]T, error))
 		if record.Kind != KindData {
 			return emit(record)
 		}
-		value, ok := record.Value.(T)
-		if !ok {
-			return nil
+		value, err := typedValue[T](name, record)
+		if err != nil {
+			return err
 		}
 		values, err := fn(ctx, value)
 		if err != nil {

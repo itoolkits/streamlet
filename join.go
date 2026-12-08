@@ -62,13 +62,13 @@ func JoinLatestSides[L, R, O any](name, leftSide, rightSide string, fn JoinFunc[
 			return nil
 		}
 
-		leftValue, ok := left.Value.(L)
-		if !ok {
-			return nil
+		leftValue, err := typedValue[L](name, left)
+		if err != nil {
+			return err
 		}
-		rightValue, ok := right.Value.(R)
-		if !ok {
-			return nil
+		rightValue, err := typedValue[R](name, right)
+		if err != nil {
+			return err
 		}
 		value, err := fn(ctx, record.Key, leftValue, rightValue)
 		if err != nil {

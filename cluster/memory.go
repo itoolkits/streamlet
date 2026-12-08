@@ -63,19 +63,28 @@ func (c *MemoryCoordinator) Unregister(ctx context.Context, id string) error {
 	return nil
 }
 
+// Instances lists the live instances of a service and drops the ones whose
+// registration aged out. Expiry has to delete the entry, not merely hide it:
+// every heartbeat writes a fresh instance here and nothing else ever removes one,
+// so a long-running coordinator would otherwise keep one map entry per instance
+// that ever registered.
 func (c *MemoryCoordinator) Instances(ctx context.Context, service string) ([]ServiceInstance, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	now := c.clock()
 	out := make([]ServiceInstance, 0, len(c.instances))
-	for _, instance := range c.instances {
+	for id, instance := range c.instances {
+		expired := c.ttl > 0 && now.Sub(instance.UpdatedAt) > c.ttl
+		if expired {
+			delete(c.instances, id)
+		}
 		if service != "" && instance.Service != service {
 			continue
 		}
-		if c.ttl > 0 && now.Sub(instance.UpdatedAt) > c.ttl {
+		if expired {
 			continue
 		}
 		out = append(out, cloneInstance(instance))
@@ -105,4 +114,17 @@ func cloneInstance(instance ServiceInstance) ServiceInstance {
 		}
 	}
 	return clone
+}
+
+// cloneInstances copies a slice and every instance in it, so a caller owns what it
+// got back and cannot reach into a cached list through the elements.
+func cloneInstances(instances []ServiceInstance) []ServiceInstance {
+	if instances == nil {
+		return nil
+	}
+	out := make([]ServiceInstance, len(instances))
+	for i := range instances {
+		out[i] = cloneInstance(instances[i])
+	}
+	return out
 }

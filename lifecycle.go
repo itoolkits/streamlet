@@ -17,6 +17,17 @@ type Flusher interface {
 	Flush(ctx context.Context) error
 }
 
+// EndOfInputFlusher is implemented by processors that hold records until a
+// watermark releases them and therefore still owe output when their input ends
+// without a final watermark: a source that emits none, or a graceful stop. The
+// runtime calls FlushTo once, after the node's last record and before its
+// outputs are closed, so what it emits still reaches the nodes downstream. It is
+// not called when the pipeline failed: those aggregates are partial, and a sink
+// may already have written them.
+type EndOfInputFlusher interface {
+	FlushTo(ctx context.Context, emit func(Record) error) error
+}
+
 // Closer is implemented by components owning resources (connections, files,
 // clients) that must be released when the pipeline stops. The runtime also
 // honours io.Closer for components that already follow that convention.

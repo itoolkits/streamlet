@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	stdrpc "net/rpc"
 	"sync"
@@ -238,13 +239,195 @@ func TestRegisterValueTypeAllowsCustomStructs(t *testing.T) {
 	}
 }
 
+// TestClientPoolKeepsTheConnectionWhenTheRuntimeRejectsARecord pins K-10: the
+// remote runtime refusing a record is the connection working as intended, and
+// dropping it there failed every concurrent call on the same multiplexed
+// connection with ErrShutdown.
+func TestClientPoolKeepsTheConnectionWhenTheRuntimeRejectsARecord(t *testing.T) {
+	accepter := &rejectingAccepter{}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+	go func() { _ = NewServer(accepter).Serve(listener) }()
+
+	pool := NewClientPool()
+	defer pool.Close()
+	instance := cluster.ServiceInstance{ID: "remote", RPCAddr: listener.Addr().String()}
+	envelope := streamlet.RecordEnvelope{Job: "j", From: "source", To: "missing", Record: streamlet.Data("k", 1)}
+
+	err = pool.Send(context.Background(), instance, envelope)
+	if err == nil {
+		t.Fatal("Send() = nil, want the rejection from the remote runtime")
+	}
+	if IsConnectionError(err) {
+		t.Fatalf("Send() = %v, want an application-level rejection", err)
+	}
+	if got := pool.entries(); got != 1 {
+		t.Fatalf("pool holds %d entries after a rejected record, want the connection kept", got)
+	}
+
+	// The connection must still be usable, without a redial.
+	if err := pool.Send(context.Background(), instance, envelope); err == nil {
+		t.Fatal("second Send() = nil, want the rejection")
+	}
+	if got := pool.entries(); got != 1 {
+		t.Fatalf("pool holds %d entries, want the connection reused", got)
+	}
+	if got := accepter.count(); got != 2 {
+		t.Fatalf("the remote accepted %d records, want 2 on one connection", got)
+	}
+}
+
+// TestClientPoolKeepsTheConnectionWhenTheCallerGivesUp is the other half of K-10:
+// a caller whose own context expires must not tear down a connection that is
+// still healthy for everybody else on it.
+func TestClientPoolKeepsTheConnectionWhenTheCallerGivesUp(t *testing.T) {
+	release := make(chan struct{})
+	accepter := &blockingAccepter{release: release}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+	go func() { _ = NewServer(accepter).Serve(listener) }()
+
+	pool := NewClientPool()
+	defer pool.Close()
+	instance := cluster.ServiceInstance{ID: "remote", RPCAddr: listener.Addr().String()}
+	envelope := streamlet.RecordEnvelope{Job: "j", From: "source", To: "sink", Record: streamlet.Data("k", 1)}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := pool.Send(ctx, instance, envelope); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Send() = %v, want context.DeadlineExceeded", err)
+	}
+	if got := pool.entries(); got != 1 {
+		t.Fatalf("pool holds %d entries after the caller gave up, want the connection kept", got)
+	}
+
+	// The same connection still serves a caller that is willing to wait.
+	close(release)
+	if err := pool.Send(context.Background(), instance, envelope); err != nil {
+		t.Fatalf("send on the kept connection: %v", err)
+	}
+	if got := pool.entries(); got != 1 {
+		t.Fatalf("pool holds %d entries, want the connection reused", got)
+	}
+}
+
+// TestClientPoolDropsAConnectionThatDied pins the other direction: a transport
+// failure has to take the connection out of the pool, otherwise every later send
+// keeps failing on it.
+func TestClientPoolDropsAConnectionThatDied(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	server := NewServer(&countingAccepter{})
+	go func() { _ = server.Serve(listener) }()
+
+	pool := NewClientPool()
+	defer pool.Close()
+	instance := cluster.ServiceInstance{ID: "remote", RPCAddr: listener.Addr().String()}
+	envelope := streamlet.RecordEnvelope{Job: "j", From: "source", To: "sink", Record: streamlet.Data("k", 1)}
+	if err := pool.Send(context.Background(), instance, envelope); err != nil {
+		t.Fatalf("first send: %v", err)
+	}
+	if got := pool.entries(); got != 1 {
+		t.Fatalf("pool holds %d entries, want the connection pooled", got)
+	}
+
+	// The peer goes away mid-call, so the read loop sees the connection die.
+	server.Shutdown()
+	deadline := time.After(2 * time.Second)
+	for {
+		err = pool.Send(context.Background(), instance, envelope)
+		if err == nil {
+			t.Fatal("Send() = nil after the server went away")
+		}
+		if pool.entries() == 0 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("Send() = %v and the pool still holds the dead connection", err)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
 func TestIsConnectionErrorSeparatesTransportFromRejection(t *testing.T) {
 	if !IsConnectionError(ErrShutdown) {
 		t.Fatal("ErrShutdown must count as a connection error")
 	}
+	if !IsConnectionError(io.EOF) {
+		t.Fatal("a closed stream must count as a connection error")
+	}
+	if !IsConnectionError(io.ErrUnexpectedEOF) {
+		t.Fatal("a half-closed stream must count as a connection error")
+	}
+	if !IsConnectionError(&net.OpError{Op: "read", Err: errors.New("connection reset by peer")}) {
+		t.Fatal("a net.Error must count as a connection error")
+	}
 	if IsConnectionError(errors.New("unknown target node")) {
 		t.Fatal("a rejection from the remote runtime is not a connection error")
 	}
+	if IsConnectionError(context.DeadlineExceeded) {
+		t.Fatal("a caller's deadline is not a connection error")
+	}
+	if IsConnectionError(nil) {
+		t.Fatal("no error is not a connection error")
+	}
+}
+
+func (p *ClientPool) entries() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.clients)
+}
+
+type rejectingAccepter struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (a *rejectingAccepter) Accept(context.Context, streamlet.RecordEnvelope) error {
+	a.mu.Lock()
+	a.n++
+	a.mu.Unlock()
+	return errors.New("unknown target node")
+}
+
+func (a *rejectingAccepter) count() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.n
+}
+
+type blockingAccepter struct {
+	release chan struct{}
+	mu      sync.Mutex
+	n       int
+}
+
+func (a *blockingAccepter) Accept(ctx context.Context, _ streamlet.RecordEnvelope) error {
+	a.mu.Lock()
+	a.n++
+	a.mu.Unlock()
+	select {
+	case <-a.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (a *blockingAccepter) count() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.n
 }
 
 type countingAccepter struct {

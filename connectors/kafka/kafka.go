@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"maps"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	streamlet "github.com/itoolkits/streamlet"
@@ -33,7 +33,30 @@ type SourceConfig struct {
 	// CommitInterval controls how often marked offsets are committed in the
 	// background. Defaults to DefaultCommitInterval.
 	CommitInterval time.Duration
-	Options        []kgo.Opt
+	// OnDecodeError, when set, is called for every record whose Decode failed.
+	// The source skips that record either way; the callback only decides who
+	// learns about it. It must not block for long: it runs on the poll goroutine.
+	OnDecodeError func(Message, error)
+	// OnFetchError, when set, is called for every per-partition fetch error.
+	// Those errors are transient (leader elections and the like), so the source
+	// keeps polling; the callback is how they become visible. It must not block.
+	OnFetchError func(topic string, partition int32, err error)
+	// Stats, when set, receives the counters for the records and partitions the
+	// source had to skip. NewSource still returns a plain streamlet.Source, so a
+	// caller that wants the numbers passes its own counter block in here.
+	Stats   *SourceStats
+	Options []kgo.Opt
+}
+
+// SourceStats counts what a source had to drop to stay alive. The counters are
+// cumulative for the lifetime of the process and safe for concurrent use.
+type SourceStats struct {
+	// DecodeErrors counts records whose Decode returned an error. They are
+	// skipped (and, with a consumer group, marked) rather than stopping the job.
+	DecodeErrors atomic.Int64
+	// FetchErrors counts per-partition fetch errors franz-go reported. The next
+	// poll retries the partition, so the same partition can be counted repeatedly.
+	FetchErrors atomic.Int64
 }
 
 // DefaultCommitInterval matches franz-go's own default and keeps the source off
@@ -54,7 +77,7 @@ type SinkConfig struct {
 type kafkaClient interface {
 	PollFetches(ctx context.Context) kgo.Fetches
 	MarkCommitRecords(rs ...*kgo.Record)
-	CommitUncommittedOffsets(ctx context.Context) error
+	CommitMarkedOffsets(ctx context.Context) error
 	Produce(ctx context.Context, r *kgo.Record, promise func(*kgo.Record, error))
 	Flush(ctx context.Context) error
 	Close()
@@ -81,15 +104,22 @@ func NewSource(name string, cfg *SourceConfig) streamlet.Source {
 
 		grouped := cfg.ConsumerGroup != ""
 		if grouped {
-			// Marks are autocommitted in the background; flush the last ones on the
+			// The loop advances marks, not uncommitted offsets, so the shutdown
+			// commit has to ask for the marks: CommitUncommittedOffsets would
+			// commit offsets past records that were never emitted. Marks are
+			// autocommitted in the background; this flushes the last ones on the
 			// way out so a graceful stop does not replay the final batch.
 			defer func() {
 				commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitInterval(cfg))
 				defer cancel()
-				_ = client.CommitUncommittedOffsets(commitCtx)
+				_ = client.CommitMarkedOffsets(commitCtx)
 			}()
 		}
 
+		stats := cfg.Stats
+		if stats == nil {
+			stats = &SourceStats{}
+		}
 		for {
 			fetches := client.PollFetches(ctx)
 			if err := ctx.Err(); err != nil {
@@ -99,13 +129,39 @@ func NewSource(name string, cfg *SourceConfig) streamlet.Source {
 				for _, topic := range fetch.Topics {
 					for _, partition := range topic.Partitions {
 						if partition.Err != nil {
-							return partition.Err
+							// A per-partition fetch error is usually transient (leader
+							// election, coordinator change) and franz-go keeps retrying
+							// on the next poll, so the source must not die on it. A
+							// client that is gone or a cancelled context is a different
+							// story and still stops the source.
+							if errors.Is(partition.Err, context.Canceled) || errors.Is(partition.Err, context.DeadlineExceeded) {
+								return partition.Err
+							}
+							if errors.Is(partition.Err, kgo.ErrClientClosed) {
+								return partition.Err
+							}
+							stats.FetchErrors.Add(1)
+							if cfg.OnFetchError != nil {
+								cfg.OnFetchError(topic.Topic, partition.Partition, partition.Err)
+							}
+							continue
 						}
 						for _, record := range partition.Records {
 							message := messageFromKafkaRecord(record, topic.Topic, partition.Partition)
 							emitted, err := decode(message)
 							if err != nil {
-								return err
+								// One malformed record must not take the job down: skip
+								// it, report it, and keep the offsets moving so the
+								// partition does not replay the same poison record
+								// forever.
+								stats.DecodeErrors.Add(1)
+								if cfg.OnDecodeError != nil {
+									cfg.OnDecodeError(message, err)
+								}
+								if grouped {
+									client.MarkCommitRecords(record)
+								}
+								continue
 							}
 							if emitted.Timestamp.IsZero() {
 								emitted.Timestamp = message.Timestamp
@@ -147,6 +203,12 @@ type Sink struct {
 	mu        sync.Mutex
 	client    kafkaClient
 	clientErr error
+	// drained records that Flush already drained the producer's buffers, so Close
+	// does not pay for a second full drain on the normal shutdown path (the
+	// runtime calls Flush and then Close). Consume clears it again: a record
+	// produced after a Flush puts new work in the buffer that only Close can
+	// deliver.
+	drained bool
 
 	// produceErr holds the first error a produce promise reported. Produces are
 	// enqueued asynchronously, so a broker failure cannot be returned by the
@@ -211,6 +273,10 @@ func (s *Sink) Consume(ctx context.Context, record streamlet.Record) error {
 	// Async produce: ProduceSync blocked every record on a broker round trip,
 	// which caps the sink at one record per RTT and defeats franz-go's batching.
 	client.Produce(ctx, msg, s.recordProduceResult)
+	// Whatever a previous Flush drained, this record re-opens the buffer.
+	s.mu.Lock()
+	s.drained = false
+	s.mu.Unlock()
 	return nil
 }
 
@@ -248,18 +314,28 @@ func (s *Sink) Flush(ctx context.Context) error {
 	if err := client.Flush(ctx); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	s.drained = true
+	s.mu.Unlock()
 	return s.takeProduceErr()
 }
 
-// Close implements streamlet.Closer. It flushes first so a caller that skips
-// Flush does not silently discard the records still sitting in the producer's
-// buffers.
+// Close implements streamlet.Closer. It closes the producer, draining first only
+// when Flush has not already done so: a caller that skips Flush must not lose the
+// records still sitting in franz-go's buffers, but the runtime's Flush-then-Close
+// shutdown must not pay for two full drains.
 func (s *Sink) Close(ctx context.Context) error {
 	client, err := s.currentClient()
 	if err != nil || client == nil {
 		return err
 	}
-	flushErr := client.Flush(ctx)
+	s.mu.Lock()
+	drained := s.drained
+	s.mu.Unlock()
+	var flushErr error
+	if !drained {
+		flushErr = client.Flush(ctx)
+	}
 	client.Close()
 	if flushErr != nil {
 		return flushErr
@@ -361,17 +437,30 @@ func defaultEncode(record streamlet.Record) ([]byte, error) {
 	}
 }
 
+// headersFromRecord turns a record's metadata (plus the optional Headers hook)
+// into Kafka record headers. It writes straight into the slice instead of
+// merging into an intermediate map: that map was allocated, filled and thrown
+// away for every single record the sink produced. A key present in both still
+// resolves to the Headers hook's value, as it did when maps.Copy ran second.
 func headersFromRecord(record streamlet.Record, headersFn func(streamlet.Record) map[string]string) []kgo.RecordHeader {
-	headers := map[string]string{}
-	maps.Copy(headers, record.Meta)
+	var extra map[string]string
 	if headersFn != nil {
-		maps.Copy(headers, headersFn(record))
+		extra = headersFn(record)
 	}
-	if len(headers) == 0 {
+	if len(record.Meta) == 0 && len(extra) == 0 {
 		return nil
 	}
-	out := make([]kgo.RecordHeader, 0, len(headers))
-	for k, v := range headers {
+	out := make([]kgo.RecordHeader, 0, len(record.Meta)+len(extra))
+	for k, v := range record.Meta {
+		if strings.TrimSpace(k) == "" {
+			continue
+		}
+		if _, overridden := extra[k]; overridden {
+			continue
+		}
+		out = append(out, kgo.RecordHeader{Key: k, Value: []byte(v)})
+	}
+	for k, v := range extra {
 		if strings.TrimSpace(k) == "" {
 			continue
 		}

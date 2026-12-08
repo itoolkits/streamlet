@@ -123,7 +123,8 @@ func TestNonJSONBodyRejected(t *testing.T) {
 }
 
 // TestOversizedBodyRejected stops an unauthenticated POST from being decoded
-// into memory in full.
+// into memory in full, and answers 413 so a client can tell "too big" from
+// "malformed JSON".
 func TestOversizedBodyRejected(t *testing.T) {
 	app := securedApp(t, SecurityOptions{})
 	topics := make([]string, 0, 40000)
@@ -135,11 +136,21 @@ func TestOversizedBodyRejected(t *testing.T) {
 		t.Fatalf("test payload is only %d bytes, needs to exceed %d", len(body), MaxRequestBody)
 	}
 	resp := requestJSON(t, app, http.MethodPost, "/api/clusters", body)
-	if resp.Code != http.StatusBadRequest {
-		t.Fatalf("oversized POST = %d, want 400", resp.Code)
+	if resp.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized POST = %d, want 413", resp.Code)
 	}
 	if !strings.Contains(resp.Body.String(), "too large") {
 		t.Fatalf("oversized POST body = %s, want the size error", resp.Body.String())
+	}
+
+	// A chunked body declares no length, so it is only caught while decoding.
+	chunked := httptest.NewRequest(http.MethodPost, "/api/clusters", strings.NewReader(body))
+	chunked.Header.Set("Content-Type", "application/json")
+	chunked.ContentLength = -1
+	recorder := httptest.NewRecorder()
+	app.ServeHTTP(recorder, chunked)
+	if recorder.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized chunked POST = %d, want 413", recorder.Code)
 	}
 }
 
@@ -191,4 +202,30 @@ func requestWith(t *testing.T, handler http.Handler, method, path, body string, 
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	return rec
+}
+
+// TestBearerSchemeIsCaseInsensitive pins RFC 7235: the scheme is not
+// case-sensitive, so "bearer <token>" must not look like a wrong token.
+func TestBearerSchemeIsCaseInsensitive(t *testing.T) {
+	app := securedApp(t, SecurityOptions{AuthToken: "s3cret-token"})
+	for _, header := range []string{"Bearer s3cret-token", "bearer s3cret-token", "BEARER s3cret-token", "Bearer  s3cret-token", "  Bearer s3cret-token  "} {
+		resp := requestJSON(t, app, http.MethodGet, "/api/clusters", "")
+		if resp.Code != http.StatusUnauthorized {
+			t.Fatalf("baseline without header = %d, want 401", resp.Code)
+		}
+		resp = requestWith(t, app, http.MethodGet, "/api/clusters", "", func(r *http.Request) {
+			r.Header.Set("Authorization", header)
+		})
+		if resp.Code != http.StatusOK {
+			t.Fatalf("Authorization %q = %d, want 200", header, resp.Code)
+		}
+	}
+	for _, header := range []string{"Basic s3cret-token", "s3cret-token", "Bearer", "Bearer wrong", "Bearer s3cret-token extra"} {
+		resp := requestWith(t, app, http.MethodGet, "/api/clusters", "", func(r *http.Request) {
+			r.Header.Set("Authorization", header)
+		})
+		if resp.Code != http.StatusUnauthorized {
+			t.Fatalf("Authorization %q = %d, want 401", header, resp.Code)
+		}
+	}
 }

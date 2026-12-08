@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	streamlet "github.com/itoolkits/streamlet"
@@ -24,11 +25,29 @@ type Engine struct {
 	repo          Repository
 	sourceFactory SourceFactory
 	sinkFactory   SinkFactory
+	// probeSource and probeSink check whether the cluster's Kafka and Doris are
+	// reachable. They are fields so tests can drive the health state without a
+	// broker or an FE.
+	probeSource func(context.Context, ClusterConfig) probeResult
+	probeSink   func(context.Context, ClusterConfig) probeResult
+	// sampleInterval is how often the traffic history is sampled; zero uses
+	// defaultSampleInterval.
+	sampleInterval time.Duration
 
 	mu       sync.RWMutex
 	runtimes map[string]*clusterRuntime
 	locks    map[string]*sync.Mutex
 	closed   bool
+
+	// done is closed by Shutdown and stops the sampler; samplerOnce makes the
+	// loop start at most once however many clusters are started.
+	done        chan struct{}
+	doneOnce    sync.Once
+	samplerOnce sync.Once
+
+	// histMu guards history and every ring in it.
+	histMu  sync.Mutex
+	history map[string]*trafficRing
 }
 
 // ErrEngineClosed is returned once Shutdown ran: a late HTTP request must not
@@ -41,7 +60,27 @@ type clusterRuntime struct {
 	runtime *streamlet.Runtime
 	handle  *streamlet.Handle
 	cancel  context.CancelFunc
-	err     error
+	// health is the connectivity state of this runtime's Kafka and Doris. It is
+	// nil for an entry that was built by hand rather than started.
+	health *healthState
+	// err is written by the goroutine waiting on the handle and read by the
+	// snapshot paths without e.mu, so it is atomic rather than a plain field.
+	err atomic.Pointer[error]
+}
+
+func (c *clusterRuntime) setErr(err error) {
+	if err == nil {
+		c.err.Store(nil)
+		return
+	}
+	c.err.Store(&err)
+}
+
+func (c *clusterRuntime) lastErr() error {
+	if stored := c.err.Load(); stored != nil {
+		return *stored
+	}
+	return nil
 }
 
 func NewEngine(repo Repository, sourceFactory SourceFactory, sinkFactory SinkFactory) *Engine {
@@ -55,8 +94,12 @@ func NewEngine(repo Repository, sourceFactory SourceFactory, sinkFactory SinkFac
 		repo:          repo,
 		sourceFactory: sourceFactory,
 		sinkFactory:   sinkFactory,
+		probeSource:   probeKafka,
+		probeSink:     probeDoris,
 		runtimes:      make(map[string]*clusterRuntime),
 		locks:         make(map[string]*sync.Mutex),
+		history:       make(map[string]*trafficRing),
+		done:          make(chan struct{}),
 	}
 }
 
@@ -145,22 +188,23 @@ func (e *Engine) startLocked(ctx context.Context, id string) error {
 		cancel()
 		return err
 	}
-	entry := &clusterRuntime{cluster: cluster, rules: rules, runtime: runtime, handle: handle, cancel: cancel}
+	entry := &clusterRuntime{cluster: cluster, rules: rules, runtime: runtime, handle: handle, cancel: cancel, health: &healthState{}}
 	if err := e.register(id, entry); err != nil {
 		cancel()
 		_ = handle.Wait()
 		return err
 	}
+	e.startSampler()
+	// Check connectivity right away: a cluster that cannot reach its Kafka or
+	// Doris still reports "running", and the console should say so within
+	// seconds rather than after the first sampling tick.
+	go e.probeEntry(entry)
 	go func() {
 		err := handle.Wait()
 		if err != nil && errors.Is(err, context.Canceled) {
 			err = nil
 		}
-		e.mu.Lock()
-		if current := e.runtimes[id]; current == entry {
-			current.err = err
-		}
-		e.mu.Unlock()
+		entry.setErr(err)
 	}()
 	return nil
 }
@@ -176,24 +220,25 @@ func (e *Engine) StopCluster(ctx context.Context, id string) error {
 }
 
 func (e *Engine) stopLocked(ctx context.Context, id string) error {
-	e.mu.Lock()
+	e.mu.RLock()
 	entry, ok := e.runtimes[id]
-	if ok {
-		delete(e.runtimes, id)
-	}
-	e.mu.Unlock()
+	e.mu.RUnlock()
 	if !ok {
 		return ErrNotFound
 	}
 	entry.cancel()
 	if entry.handle == nil {
+		e.unregister(id, entry)
 		return nil
 	}
 	// Wait on the handle, but stay bounded by ctx: a node stuck in a shutdown hook
 	// must not hold the caller (or the process shutdown budget) forever. The entry
-	// is already unregistered, so a late drain cannot be observed as running.
+	// stays registered until the runtime really ended, so a stop that gives up
+	// here leaves a runtime that is still listed — and can be stopped again —
+	// rather than an orphan nothing can reach.
 	select {
 	case <-entry.handle.Done():
+		e.unregister(id, entry)
 		if err := entry.handle.Wait(); err != nil && !errors.Is(err, context.Canceled) {
 			return err
 		}
@@ -201,6 +246,15 @@ func (e *Engine) stopLocked(ctx context.Context, id string) error {
 	case <-ctx.Done():
 		return fmt.Errorf("cluster %q did not stop in time: %w", id, ctx.Err())
 	}
+}
+
+// unregister drops entry from the live map unless a newer runtime took its place.
+func (e *Engine) unregister(id string, entry *clusterRuntime) {
+	e.mu.Lock()
+	if e.runtimes[id] == entry {
+		delete(e.runtimes, id)
+	}
+	e.mu.Unlock()
 }
 
 func (e *Engine) RestartCluster(ctx context.Context, id string) error {
@@ -232,6 +286,11 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	e.closed = true
+	e.doneOnce.Do(func() {
+		if e.done != nil {
+			close(e.done)
+		}
+	})
 	ids := make([]string, 0, len(e.runtimes))
 	for id := range e.runtimes {
 		ids = append(ids, id)
@@ -251,19 +310,19 @@ func (e *Engine) Shutdown(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// runtimeFor returns the live runtime for id together with the last job error,
-// both read under the lock the Wait goroutine writes err with — reading entry.err
-// after releasing the lock was a data race.
+// runtimeFor returns the live runtime for id together with the last job error.
+// The error is kept in an atomic so the snapshot paths can read it without
+// holding e.mu while they walk every node.
 func (e *Engine) runtimeFor(id string) (*streamlet.Runtime, string, bool) {
 	e.mu.RLock()
-	defer e.mu.RUnlock()
 	entry, ok := e.runtimes[id]
+	e.mu.RUnlock()
 	if !ok || entry.runtime == nil {
 		return nil, "", false
 	}
 	lastErr := ""
-	if entry.err != nil {
-		lastErr = entry.err.Error()
+	if err := entry.lastErr(); err != nil {
+		lastErr = err.Error()
 	}
 	return entry.runtime, lastErr, true
 }
@@ -276,14 +335,35 @@ func (e *Engine) Snapshot(id string) (streamlet.RuntimeSnapshot, bool) {
 	return runtime.Snapshot(), true
 }
 
-func (e *Engine) Snapshots() []streamlet.RuntimeSnapshot {
+// entryFor returns the live entry for id, or nil when the cluster is not
+// running. Callers read its health or last error outside e.mu.
+func (e *Engine) entryFor(id string) *clusterRuntime {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.runtimes[id]
+}
+
+// entries returns the live entries. Callers take snapshots outside e.mu: a
+// snapshot walks every node and takes each shard lock, and holding e.mu across
+// that let one slow scrape block every start and stop.
+func (e *Engine) entries() map[string]*clusterRuntime {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if len(e.runtimes) == 0 {
 		return nil
 	}
-	snapshots := make([]streamlet.RuntimeSnapshot, 0, len(e.runtimes))
-	for _, entry := range e.runtimes {
+	out := make(map[string]*clusterRuntime, len(e.runtimes))
+	maps.Copy(out, e.runtimes)
+	return out
+}
+
+func (e *Engine) Snapshots() []streamlet.RuntimeSnapshot {
+	entries := e.entries()
+	if len(entries) == 0 {
+		return nil
+	}
+	snapshots := make([]streamlet.RuntimeSnapshot, 0, len(entries))
+	for _, entry := range entries {
 		if entry == nil || entry.runtime == nil {
 			continue
 		}
@@ -297,17 +377,20 @@ func (e *Engine) Summaries(ctx context.Context) ([]RuntimeSummary, error) {
 	if err != nil {
 		return nil, err
 	}
-	e.mu.RLock()
-	defer e.mu.RUnlock()
+	entries := e.entries()
 	out := make([]RuntimeSummary, 0, len(clusters))
 	for _, cluster := range clusters {
 		summary := RuntimeSummary{ClusterID: cluster.ID, Name: cluster.Name}
-		if entry, ok := e.runtimes[cluster.ID]; ok && entry.runtime != nil {
+		if entry, ok := entries[cluster.ID]; ok && entry.runtime != nil {
 			snapshot := entry.runtime.Snapshot()
 			summary.Running = snapshot.Running
-			summary.Error = snapshot.Error
-			if entry.err != nil && summary.Error == "" {
-				summary.Error = entry.err.Error()
+			summary.Error = pipelineErrorText(snapshot, snapshot.Error)
+			if err := entry.lastErr(); err != nil && summary.Error == "" {
+				summary.Error = pipelineErrorText(snapshot, err.Error())
+			}
+			if entry.health != nil {
+				health := entry.health.snapshot()
+				summary.Health = &health
 			}
 			summary.Nodes = len(snapshot.Job.Nodes)
 			for _, node := range snapshot.Job.Nodes {
@@ -329,21 +412,31 @@ func (e *Engine) RuntimeDetail(ctx context.Context, clusterID string) (RuntimeDe
 	if cluster.ID == "" {
 		return RuntimeDetail{}, ErrNotFound
 	}
-	runtime, lastErr, ok := e.runtimeFor(clusterID)
-	if !ok {
+	// One lookup, not two: the entry can be unregistered between a first lookup
+	// and a second one, and the health and last error are read from the same
+	// entry the snapshot came from.
+	entry := e.entryFor(clusterID)
+	if entry == nil || entry.runtime == nil {
 		return RuntimeDetail{ClusterID: cluster.ID, Name: cluster.Name}, nil
 	}
-	snapshot := runtime.Snapshot()
+	snapshot := entry.runtime.Snapshot()
 	detail := RuntimeDetail{
 		ClusterID: cluster.ID,
 		Name:      cluster.Name,
 		Running:   snapshot.Running,
-		Error:     snapshot.Error,
+		Error:     pipelineErrorText(snapshot, snapshot.Error),
 		JobName:   snapshot.Job.Name,
 		Snapshot:  snapshot,
+		Traffic:   trafficCounters(snapshot),
 	}
 	if detail.Error == "" {
-		detail.Error = lastErr
+		if err := entry.lastErr(); err != nil {
+			detail.Error = pipelineErrorText(snapshot, err.Error())
+		}
+	}
+	if entry.health != nil {
+		health := entry.health.snapshot()
+		detail.Health = &health
 	}
 	for _, node := range snapshot.Job.Nodes {
 		detail.Nodes = append(detail.Nodes, RuntimeNodeDetail{
@@ -398,35 +491,66 @@ func (e *Engine) BuildJob(cluster ClusterConfig, rules []Rule) (*streamlet.Job, 
 	if len(rules) == 0 {
 		return nil, errors.New("at least one enabled rule is required")
 	}
-	job := streamlet.NewJob("metric-cluster-"+cluster.ID).
-		AddSource("kafka", e.sourceFactory(cluster), streamlet.WithLabel("cluster", cluster.ID)).
-		AddProcessor("expand-envelope", expandEnvelopeProcessor(), streamlet.WithLabel("cluster", cluster.ID)).
-		Connect("kafka", "expand-envelope")
+	// Re-check the stored config against the policy this process runs with: the
+	// cluster may have been saved by an older build, or under a different
+	// -doris-allowed-hosts, and the sink dials whatever it is given.
+	if err := cluster.Validate(); err != nil {
+		return nil, fmt.Errorf("cluster %q: %w", cluster.ID, err)
+	}
 
+	// The watermark is graph-wide, so it carries the largest allowed lateness of
+	// any rule: a rule then never loses a record it would have accepted, at the
+	// cost of a rule with a shorter delay keeping its windows open a little longer.
+	var watermarkLag time.Duration
 	for _, rule := range rules {
 		if err := rule.Validate(); err != nil {
 			return nil, fmt.Errorf("rule %q: %w", rule.ID, err)
 		}
+		if rule.writeMode() == "direct" {
+			continue
+		}
+		_, _, delay, err := rule.WindowDurations()
+		if err != nil {
+			return nil, fmt.Errorf("rule %q: %w", rule.ID, err)
+		}
+		if delay > watermarkLag {
+			watermarkLag = delay
+		}
+	}
+
+	// Every rule sees every record, so the fan-out to the per-rule branches is a
+	// broadcast. The default forward mode refuses a node with more than one
+	// outgoing edge, which meant a cluster with two enabled rules could never
+	// start at all.
+	job := streamlet.NewJob("metric-cluster-"+cluster.ID).
+		AddSource("kafka", e.sourceFactory(cluster), streamlet.WithLabel("cluster", cluster.ID)).
+		AddProcessor("expand-envelope", expandEnvelopeProcessor(), streamlet.WithLabel("cluster", cluster.ID)).
+		AddProcessor("watermark", watermarkGenerator(watermarkLag), streamlet.WithLabel("cluster", cluster.ID)).
+		Connect("kafka", "expand-envelope").
+		Connect("expand-envelope", "watermark")
+
+	for _, rule := range rules {
 		matchName := nodeName("match", rule.ID)
 		windowName := nodeName("window", rule.ID)
 		sinkName := nodeName("doris", rule.ID)
+		// The metric names deliberately stay out of the labels: joined into one
+		// value they multiply the series count by the number of rules, and the
+		// names are already visible through the rule API.
 		labels := []streamlet.NodeOption{
 			streamlet.WithLabel("cluster", cluster.ID),
 			streamlet.WithLabel("rule", rule.ID),
-			streamlet.WithLabel("metrics", strings.Join(rule.MetricNames(), ",")),
 			streamlet.WithLabel("writeMode", rule.writeMode()),
 		}
 		if rule.writeMode() == "direct" {
 			job.AddProcessor(matchName, directRuleProcessor(rule), labels...).
 				AddSink(sinkName, e.sinkFactory(cluster, rule), labels...).
-				Connect("expand-envelope", matchName).
+				Connect("watermark", matchName, streamlet.WithEdgeMode(streamlet.EdgeBroadcast)).
 				Connect(matchName, sinkName)
 			continue
 		}
-		job.AddProcessor(matchName, matchRuleProcessor(rule), labels...)
 		size, slide, delay, err := rule.WindowDurations()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("rule %q: %w", rule.ID, err)
 		}
 		var window streamlet.Processor
 		if strings.EqualFold(rule.WindowType, "sliding") {
@@ -434,9 +558,10 @@ func (e *Engine) BuildJob(cluster ClusterConfig, rules []Rule) (*streamlet.Job, 
 		} else {
 			window = streamlet.NewTumblingWindow(windowName, size, delay, aggregateRuleWindow(rule))
 		}
-		job.AddProcessor(windowName, window, labels...).
+		job.AddProcessor(matchName, matchRuleProcessor(rule), labels...).
+			AddProcessor(windowName, window, labels...).
 			AddSink(sinkName, e.sinkFactory(cluster, rule), labels...).
-			Connect("expand-envelope", matchName).
+			Connect("watermark", matchName, streamlet.WithEdgeMode(streamlet.EdgeBroadcast)).
 			Connect(matchName, windowName).
 			Connect(windowName, sinkName)
 	}
@@ -444,6 +569,51 @@ func (e *Engine) BuildJob(cluster ClusterConfig, rules []Rule) (*streamlet.Job, 
 		return nil, err
 	}
 	return job, nil
+}
+
+// watermarkInterval bounds how often the generator emits. Watermarks are cheap
+// downstream (a window whose next trigger is still ahead skips the scan), but
+// one per record would still double the traffic on every edge.
+const watermarkInterval = time.Second
+
+// watermarkGenerator derives watermarks from the event time of the records that
+// pass through it: the highest timestamp seen, minus the lag. Without a node
+// like this the web pipeline had no watermark at all, so windows only ever
+// opened — nothing was aggregated until the bucket cap evicted it early, and a
+// graceful stop flushed nothing.
+func watermarkGenerator(lag time.Duration) streamlet.Processor {
+	var mu sync.Mutex
+	var maxEvent time.Time
+	var emitted time.Time
+	var lastEmit time.Time
+	return streamlet.NewProcessor("watermark", func(ctx context.Context, record streamlet.Record, emit func(streamlet.Record) error) error {
+		if record.Kind != streamlet.KindData {
+			return emit(record)
+		}
+		mu.Lock()
+		if record.Timestamp.After(maxEvent) {
+			maxEvent = record.Timestamp
+		}
+		now := time.Now()
+		candidate := maxEvent.Add(-lag)
+		// Monotonic, and rate-limited by wall clock: a burst of records with
+		// increasing timestamps must not become a burst of watermarks.
+		advance := candidate.After(emitted) && now.Sub(lastEmit) >= watermarkInterval
+		if advance {
+			emitted = candidate
+			lastEmit = now
+		}
+		mu.Unlock()
+		if err := emit(record); err != nil {
+			return err
+		}
+		if advance {
+			// After the record that advanced it, so that record can never be
+			// judged late by a window the same watermark closes.
+			return emit(streamlet.Watermark(candidate))
+		}
+		return nil
+	})
 }
 
 func kafkaSourceFactory(cluster ClusterConfig) streamlet.Source {
@@ -478,6 +648,7 @@ func dorisSinkFactory(cluster ClusterConfig, rule Rule) streamlet.Sink {
 		BatchSize:     cluster.DorisBatchSize,
 		FlushInterval: flushInterval,
 		MaxRetries:    cluster.DorisMaxRetries,
+		HTTPClient:    guardedDorisClient(),
 	})
 }
 
@@ -690,26 +861,33 @@ func parseMetricTime(value string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("invalid metric time %q", value)
 }
 
+// nodeName builds a graph node name from a prefix and a rule ID. The encoding
+// has to be injective: mapping every disallowed character to '-' made "a.b" and
+// "a-b" the same node, and AddProcessor panics on a duplicate name, which took
+// the HTTP handler down. A disallowed byte becomes "~" plus two hex digits and
+// "~" itself is encoded like any other, so two different IDs never collide.
 func nodeName(prefix, id string) string {
-	id = strings.Map(func(r rune) rune {
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(prefix) + 1 + len(id))
+	b.WriteString(prefix)
+	b.WriteByte('-')
+	for i := 0; i < len(id); i++ {
+		c := id[i]
 		switch {
-		case r >= 'a' && r <= 'z':
-			return r
-		case r >= 'A' && r <= 'Z':
-			return r
-		case r >= '0' && r <= '9':
-			return r
-		case r == '-' || r == '_':
-			return r
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_':
+			b.WriteByte(c)
 		default:
-			return '-'
+			b.WriteByte('~')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&0x0f])
 		}
-	}, id)
-	id = strings.Trim(id, "-")
-	if id == "" {
-		id = "rule"
 	}
-	return prefix + "-" + id
+	if id == "" {
+		// "~" is the one name the encoding above can never produce.
+		b.WriteByte('~')
+	}
+	return b.String()
 }
 
 func cloneMap(in map[string]string) map[string]string {

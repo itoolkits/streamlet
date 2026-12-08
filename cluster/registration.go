@@ -28,6 +28,16 @@ type InstanceHeartbeater interface {
 	HeartbeatInstance(ctx context.Context, instance ServiceInstance) error
 }
 
+// InstanceUnregistrar is the fast path for removing a registration. Unregister
+// only carries an ID, so key-value backends have to read and decode the whole
+// service prefix to find the one key they already know: cost is O(cluster size)
+// per shutdown. A backend that implements this deletes the instance's own key
+// from the instance it is handed instead. Unregister(ctx, id) stays for callers
+// that only have the ID.
+type InstanceUnregistrar interface {
+	UnregisterInstance(ctx context.Context, instance ServiceInstance) error
+}
+
 // ttlReporter lets a backend state its own registration lifetime so the default
 // heartbeat interval tracks it instead of being guessed twice.
 type ttlReporter interface {
@@ -116,7 +126,11 @@ func (r *Registration) Err() error {
 }
 
 // Instance returns the registered instance.
-func (r *Registration) Instance() ServiceInstance { return r.instance }
+func (r *Registration) Instance() ServiceInstance {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.instance
+}
 
 // Close stops renewing and removes the instance from the coordinator. It is safe
 // to call more than once.
@@ -136,7 +150,11 @@ func (r *Registration) Close() error {
 	// stale entry that peers keep routing to until the TTL expires.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return r.coordinator.Unregister(ctx, r.instance.ID)
+	instance := r.Instance()
+	if fast, ok := r.coordinator.(InstanceUnregistrar); ok {
+		return fast.UnregisterInstance(ctx, instance)
+	}
+	return r.coordinator.Unregister(ctx, instance.ID)
 }
 
 func (r *Registration) loop(ctx context.Context) {
@@ -160,7 +178,7 @@ func (r *Registration) loop(ctx context.Context) {
 func (r *Registration) beat(ctx context.Context) {
 	err := r.heartbeat(ctx)
 	if errors.Is(err, ErrNotRegistered) {
-		err = r.coordinator.Register(ctx, r.instance)
+		err = r.coordinator.Register(ctx, r.current())
 	}
 	if errors.Is(err, context.Canceled) {
 		return
@@ -176,9 +194,21 @@ func (r *Registration) beat(ctx context.Context) {
 
 func (r *Registration) heartbeat(ctx context.Context) error {
 	if fast, ok := r.coordinator.(InstanceHeartbeater); ok {
-		return fast.HeartbeatInstance(ctx, r.instance)
+		return fast.HeartbeatInstance(ctx, r.current())
 	}
 	return r.coordinator.Heartbeat(ctx, r.instance.ID)
+}
+
+// current returns the instance to write back, with a fresh timestamp. Every
+// backend only fills in UpdatedAt when it is zero, so re-registering the
+// construction-time value after an expiry writes a registration that is already
+// older than the TTL: the instance comes back and is filtered out of routing
+// again immediately.
+func (r *Registration) current() ServiceInstance {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.instance.UpdatedAt = time.Now()
+	return r.instance
 }
 
 func defaultInterval(coordinator Coordinator) time.Duration {

@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 type Repository interface {
@@ -234,7 +237,7 @@ func (r *MySQLRepository) Init(ctx context.Context) error {
 			enabled BOOLEAN NOT NULL,
 			created_at TIMESTAMP(6) NOT NULL,
 			updated_at TIMESTAMP(6) NOT NULL,
-			INDEX idx_cluster_id (cluster_id)
+			INDEX idx_cluster_enabled (cluster_id, enabled)
 		)`, r.ruleTable()),
 	}
 	for _, stmt := range stmts {
@@ -242,7 +245,19 @@ func (r *MySQLRepository) Init(ctx context.Context) error {
 			return err
 		}
 	}
+	// Tables created before the composite index existed keep the single-column
+	// one. ListEnabledRules filters on cluster_id and enabled together, which the
+	// composite index serves as a prefix range; adding it is idempotent here
+	// because a duplicate key name (1061) is the "already there" answer.
+	if _, err := r.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD INDEX idx_cluster_enabled (cluster_id, enabled)", r.ruleTable())); err != nil && !isDuplicateKeyName(err) {
+		return err
+	}
 	return nil
+}
+
+func isDuplicateKeyName(err error) bool {
+	var myErr *mysql.MySQLError
+	return errors.As(err, &myErr) && myErr.Number == 1061
 }
 
 func (r *MySQLRepository) ListClusters(ctx context.Context) ([]ClusterConfig, error) {
@@ -472,27 +487,19 @@ func keepPassword(incoming, existing string) string {
 }
 
 func sortClusters(clusters []ClusterConfig) {
-	sortFunc(clusters, func(a, b ClusterConfig) bool {
-		if a.Name == b.Name {
-			return a.ID < b.ID
+	slices.SortFunc(clusters, func(a, b ClusterConfig) int {
+		if a.Name != b.Name {
+			return strings.Compare(a.Name, b.Name)
 		}
-		return a.Name < b.Name
+		return strings.Compare(a.ID, b.ID)
 	})
 }
 
 func sortRules(rules []Rule) {
-	sortFunc(rules, func(a, b Rule) bool {
-		if a.Name == b.Name {
-			return a.ID < b.ID
+	slices.SortFunc(rules, func(a, b Rule) int {
+		if a.Name != b.Name {
+			return strings.Compare(a.Name, b.Name)
 		}
-		return a.Name < b.Name
+		return strings.Compare(a.ID, b.ID)
 	})
-}
-
-func sortFunc[T any](values []T, less func(T, T) bool) {
-	for i := 1; i < len(values); i++ {
-		for j := i; j > 0 && less(values[j], values[j-1]); j-- {
-			values[j], values[j-1] = values[j-1], values[j]
-		}
-	}
 }

@@ -45,8 +45,34 @@ func TestCoordinatorUnregisterDeletesInstanceKey(t *testing.T) {
 	}
 }
 
+// TestCoordinatorUnregisterInstanceSkipsThePrefixScan pins the fast path: closing
+// a registration must not read and decode every key under the service prefix.
+func TestCoordinatorUnregisterInstanceSkipsThePrefixScan(t *testing.T) {
+	client := newFakeClient()
+	coordinator := NewCoordinator(client, "/test", time.Minute)
+	instance := cluster.ServiceInstance{ID: "a", Service: "agg"}
+	if err := coordinator.Register(context.Background(), instance); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	client.prefixReads = 0
+	if err := coordinator.UnregisterInstance(context.Background(), instance); err != nil {
+		t.Fatalf("unregister instance: %v", err)
+	}
+	if client.prefixReads != 0 {
+		t.Fatalf("UnregisterInstance scanned the prefix %d times, want 0", client.prefixReads)
+	}
+	instances, err := coordinator.Instances(context.Background(), "agg")
+	if err != nil {
+		t.Fatalf("instances: %v", err)
+	}
+	if len(instances) != 0 {
+		t.Fatalf("instances = %#v, want none", instances)
+	}
+}
+
 type fakeClient struct {
-	values map[string][]byte
+	values      map[string][]byte
+	prefixReads int
 }
 
 func newFakeClient() *fakeClient {
@@ -73,6 +99,7 @@ func (f *fakeClient) GetPrefix(ctx context.Context, prefix string) ([]KV, error)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	f.prefixReads++
 	out := make([]KV, 0)
 	for key, value := range f.values {
 		if strings.HasPrefix(key, prefix) {

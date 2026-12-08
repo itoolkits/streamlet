@@ -621,7 +621,7 @@ func TestRuntimeSerializesSameKeyWithinParallelNode(t *testing.T) {
 			seenConcurrent = true
 		}
 		active[record.Key] = true
-		owner := hashString(record.Key) % 8
+		owner := shardHash(record.Key) % 8
 		if prev, ok := owners[record.Key]; ok && prev != owner {
 			t.Fatalf("key %q changed owner from %d to %d", record.Key, prev, owner)
 		}
@@ -703,5 +703,534 @@ func TestRuntimeProcessesBroadcastWatermarkOncePerParallelNode(t *testing.T) {
 	}
 	if got := output[len(output)-1]; got.Kind != KindWatermark || !got.Timestamp.Equal(watermark.Timestamp) {
 		t.Fatalf("last output = %#v, want watermark %#v", got, watermark)
+	}
+}
+
+// TestRuntimeGracefulCancelDrainsAcceptedRecords covers the cancellation path:
+// a cancelled run used to exit with whatever happened to be in flight, so most
+// of what the source had already emitted never reached the sink.
+func TestRuntimeGracefulCancelDrainsAcceptedRecords(t *testing.T) {
+	const records = 40
+	emitted := make(chan struct{})
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		for i := range records {
+			if err := emit(Data("k", i)); err != nil {
+				return err
+			}
+		}
+		close(emitted)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	var mu sync.Mutex
+	var got []int
+	sink := NewSink("collect", func(ctx context.Context, record Record) error {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, record.Value.(int))
+		return nil
+	})
+	job := NewJob("drain-on-cancel").
+		AddSource("input", source).
+		AddSink("collect", sink, WithQueueSize(records)).
+		Connect("input", "collect")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	handle, err := NewRuntime(job).Start(ctx)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	<-emitted
+	cancel()
+	if err := handle.Wait(); err != nil {
+		t.Fatalf("wait after cancel = %v, want nil", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != records {
+		t.Fatalf("sink got %d records, want %d (%v)", len(got), records, got)
+	}
+}
+
+// TestRuntimeWrappedCancellationFromComponentIsAFailure is the other half of the
+// cancellation fix: a connector whose own context expired reports a wrapped
+// context error while the pipeline is healthy. That is a real failure, and the
+// runtime used to end the whole job with nil.
+func TestRuntimeWrappedCancellationFromComponentIsAFailure(t *testing.T) {
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		return fmt.Errorf("fetch: %w", context.DeadlineExceeded)
+	})
+	job := NewJob("wrapped-cancel").
+		AddSource("input", source).
+		AddSink("discard", NewDiscardSink("discard")).
+		Connect("input", "discard")
+
+	err := NewRuntime(job).Run(context.Background())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("run = %v, want the wrapped deadline error", err)
+	}
+}
+
+// TestRuntimeForwardsBarrierDownstream: a barrier is what tells a node to
+// snapshot. Swallowing it left every node but the first one blind to
+// checkpoints.
+func TestRuntimeForwardsBarrierDownstream(t *testing.T) {
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		if err := emit(Data("a", 1)); err != nil {
+			return err
+		}
+		return emit(Barrier("cp-1"))
+	})
+	var mu sync.Mutex
+	var barriers []string
+	sink := NewSink("collect", func(ctx context.Context, record Record) error {
+		if record.Kind == KindBarrier {
+			mu.Lock()
+			barriers = append(barriers, record.Meta["checkpoint"])
+			mu.Unlock()
+		}
+		return nil
+	})
+	job := NewJob("barrier-forward").
+		AddSource("input", source).
+		AddProcessor("pass", Passthrough("pass")).
+		AddSink("collect", sink).
+		Connect("input", "pass").
+		Connect("pass", "collect")
+
+	runtime := NewRuntime(job, WithStateStore(state.NewMemoryStore()))
+	if err := runtime.Run(context.Background()); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !reflect.DeepEqual(barriers, []string{"cp-1"}) {
+		t.Fatalf("sink saw barriers %v, want [cp-1]", barriers)
+	}
+	if _, err := runtime.LoadCheckpoint(context.Background(), "cp-1"); err != nil {
+		t.Fatalf("load checkpoint: %v", err)
+	}
+}
+
+// TestRuntimeHashEdgeSpreadsKeysOverTargetShardPairs pins the decorrelation of
+// target and shard selection: both used to reduce the same hash, so with one
+// shard per target a key could only ever land on the shard whose index matched
+// its target and the other shards sat idle.
+func TestRuntimeHashEdgeSpreadsKeysOverTargetShardPairs(t *testing.T) {
+	const targets = 4
+	const shards = 4
+	const keys = 1000
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		for i := range keys {
+			if err := emit(Data(fmt.Sprintf("key-%04d", i), i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+
+	var mu sync.Mutex
+	owners := make(map[string]string, keys)
+	pairs := make(map[[2]int]int)
+	job := NewJob("decorrelate").
+		AddSource("input", source).
+		AddSink("discard", NewDiscardSink("discard"))
+	for target := range targets {
+		name := fmt.Sprintf("p%d", target)
+		job.AddProcessor(name, NewProcessor(name, func(ctx context.Context, record Record, emit func(Record) error) error {
+			mu.Lock()
+			owners[record.Key] = name
+			pairs[[2]int{target, int(shardHash(record.Key) % shards)}]++
+			mu.Unlock()
+			return emit(record)
+		}), WithParallelism(shards))
+		job.Connect("input", name, WithEdgeMode(EdgeHash), WithHashKey("key"))
+		job.Connect(name, "discard")
+	}
+
+	if err := NewRuntime(job).Run(context.Background()); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(owners) != keys {
+		t.Fatalf("keys delivered = %d, want %d", len(owners), keys)
+	}
+	for key, name := range owners {
+		if want := fmt.Sprintf("p%d", hashString(key)%targets); name != want {
+			t.Fatalf("key %q went to %s, want %s: target selection changed", key, name, want)
+		}
+	}
+	if len(pairs) != targets*shards {
+		t.Fatalf("target/shard pairs used = %d, want %d (%v)", len(pairs), targets*shards, pairs)
+	}
+}
+
+// TestRuntimeAlignsWatermarksAcrossSources: with two sources feeding one node,
+// the node's watermark is the minimum of the two, not whichever arrived last.
+func TestRuntimeAlignsWatermarksAcrossSources(t *testing.T) {
+	left := NewSource("left", func(ctx context.Context, emit func(Record) error) error {
+		if err := emit(DataAt("l", 1, time.Unix(1, 0))); err != nil {
+			return err
+		}
+		return emit(Watermark(time.Unix(10, 0)))
+	})
+	right := NewSource("right", func(ctx context.Context, emit func(Record) error) error {
+		if err := emit(DataAt("r", 2, time.Unix(1, 0))); err != nil {
+			return err
+		}
+		return emit(Watermark(time.Unix(50, 0)))
+	})
+	var mu sync.Mutex
+	var keys []string
+	var watermarks []time.Time
+	sink := NewSink("collect", func(ctx context.Context, record Record) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if record.Kind == KindWatermark {
+			watermarks = append(watermarks, record.Timestamp)
+			return nil
+		}
+		keys = append(keys, record.Key)
+		return nil
+	})
+	job := NewJob("align-sources").
+		AddSource("left", left).
+		AddSource("right", right).
+		AddSink("collect", sink).
+		Connect("left", "collect").
+		Connect("right", "collect")
+
+	if err := NewRuntime(job).Run(context.Background()); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(keys) != 2 {
+		t.Fatalf("data records = %v, want one per source", keys)
+	}
+	if len(watermarks) != 1 || !watermarks[0].Equal(time.Unix(10, 0)) {
+		t.Fatalf("watermarks = %v, want only the minimum (10)", watermarks)
+	}
+}
+
+// TestRuntimeHoldsWatermarkUntilEverySourceReports: a source that has not
+// reported a watermark holds the other's back — forwarding it would close
+// windows the silent source has not finished filling — and the held watermark
+// is released once it does.
+func TestRuntimeHoldsWatermarkUntilEverySourceReports(t *testing.T) {
+	rightDone := make(chan struct{})
+	left := NewSource("left", func(ctx context.Context, emit func(Record) error) error {
+		if err := emit(DataAt("l", 1, time.Unix(1, 0))); err != nil {
+			return err
+		}
+		<-rightDone
+		return emit(Watermark(time.Unix(20, 0)))
+	})
+	right := NewSource("right", func(ctx context.Context, emit func(Record) error) error {
+		if err := emit(DataAt("r", 2, time.Unix(1, 0))); err != nil {
+			return err
+		}
+		if err := emit(Watermark(time.Unix(50, 0))); err != nil {
+			return err
+		}
+		close(rightDone)
+		return nil
+	})
+	var mu sync.Mutex
+	var watermarks []time.Time
+	sink := NewSink("collect", func(ctx context.Context, record Record) error {
+		if record.Kind == KindWatermark {
+			mu.Lock()
+			watermarks = append(watermarks, record.Timestamp)
+			mu.Unlock()
+		}
+		return nil
+	})
+	job := NewJob("hold-watermark").
+		AddSource("left", left).
+		AddSource("right", right).
+		AddSink("collect", sink).
+		Connect("left", "collect").
+		Connect("right", "collect")
+
+	if err := NewRuntime(job).Run(context.Background()); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(watermarks) != 1 || !watermarks[0].Equal(time.Unix(20, 0)) {
+		t.Fatalf("watermarks = %v, want only 20 (the 50 was held until left reported)", watermarks)
+	}
+}
+
+// TestRuntimeWindowEmitsOpenWindowsWhenInputEnds: a source that never emits a
+// watermark left every window untriggered, so its aggregates were lost.
+func TestRuntimeWindowEmitsOpenWindowsWhenInputEnds(t *testing.T) {
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		if err := emit(DataAt("a", 1, time.Unix(1, 0))); err != nil {
+			return err
+		}
+		return emit(DataAt("a", 2, time.Unix(2, 0)))
+	})
+	var mu sync.Mutex
+	var sums []int
+	sink := NewSink("collect", func(ctx context.Context, record Record) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if value, ok := record.Value.(int); ok {
+			sums = append(sums, value)
+		}
+		return nil
+	})
+	job := NewJob("window-end-of-input").
+		AddSource("input", source).
+		AddProcessor("sum", NewTumblingWindow("sum", time.Minute, 0, sumWindow)).
+		AddSink("collect", sink).
+		Connect("input", "sum").
+		Connect("sum", "collect")
+
+	if err := NewRuntime(job).Run(context.Background()); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !reflect.DeepEqual(sums, []int{3}) {
+		t.Fatalf("window aggregates = %v, want [3]", sums)
+	}
+}
+
+// TestRuntimeWindowEmitsOpenWindowsAfterGracefulCancel is the same guarantee on
+// the cancellation path, where the source is stopped rather than finished.
+func TestRuntimeWindowEmitsOpenWindowsAfterGracefulCancel(t *testing.T) {
+	emitted := make(chan struct{})
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		if err := emit(DataAt("a", 1, time.Unix(1, 0))); err != nil {
+			return err
+		}
+		if err := emit(DataAt("a", 2, time.Unix(2, 0))); err != nil {
+			return err
+		}
+		close(emitted)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	var mu sync.Mutex
+	var sums []int
+	sink := NewSink("collect", func(ctx context.Context, record Record) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if value, ok := record.Value.(int); ok {
+			sums = append(sums, value)
+		}
+		return nil
+	})
+	job := NewJob("window-cancel").
+		AddSource("input", source).
+		AddProcessor("sum", NewTumblingWindow("sum", time.Minute, 0, sumWindow)).
+		AddSink("collect", sink).
+		Connect("input", "sum").
+		Connect("sum", "collect")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	handle, err := NewRuntime(job).Start(ctx)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	<-emitted
+	cancel()
+	if err := handle.Wait(); err != nil {
+		t.Fatalf("wait after cancel = %v, want nil", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !reflect.DeepEqual(sums, []int{3}) {
+		t.Fatalf("window aggregates = %v, want [3]", sums)
+	}
+}
+
+func sumWindow(_ context.Context, state WindowState) (Record, error) {
+	sum := 0
+	for _, record := range state.Records {
+		sum += record.Value.(int)
+	}
+	return DataAt(state.Key, sum, state.End), nil
+}
+
+// TestRuntimeTypeMismatchFailsJob: a record of the wrong type used to vanish
+// inside the operator while the job kept reporting healthy.
+func TestRuntimeTypeMismatchFailsJob(t *testing.T) {
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		return emit(Data("a", "text"))
+	})
+	mapper := MapValues("to-int", func(ctx context.Context, value int) (int, error) {
+		return value * 2, nil
+	})
+	job := NewJob("type-mismatch").
+		AddSource("input", source).
+		AddProcessor("to-int", mapper).
+		AddSink("discard", NewDiscardSink("discard")).
+		Connect("input", "to-int").
+		Connect("to-int", "discard")
+
+	err := NewRuntime(job).Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "to-int") || !strings.Contains(err.Error(), "want int") {
+		t.Fatalf("run = %v, want a type mismatch error naming the operator", err)
+	}
+}
+
+func TestRuntimeFinalCheckpointIsOptional(t *testing.T) {
+	job := NewJob("final-checkpoint").
+		AddSource("input", NewSource("input", func(context.Context, func(Record) error) error { return nil })).
+		AddSink("discard", NewDiscardSink("discard")).
+		Connect("input", "discard")
+
+	for _, tc := range []struct {
+		name     string
+		opts     []RuntimeOption
+		wantKeys int
+	}{
+		{"default", nil, 1},
+		{"disabled", []RuntimeOption{WithFinalCheckpoint(false)}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := state.NewMemoryStore()
+			opts := append([]RuntimeOption{WithStateStore(store)}, tc.opts...)
+			if err := NewRuntime(job, opts...).Run(context.Background()); err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			keys, err := store.Keys(context.Background())
+			if err != nil {
+				t.Fatalf("list state keys: %v", err)
+			}
+			if len(keys) != tc.wantKeys {
+				t.Fatalf("state keys = %v, want %d", keys, tc.wantKeys)
+			}
+		})
+	}
+}
+
+// TestRuntimeAcceptDuringStartIsSafe exercises Accept racing Start: Start
+// rebuilds the node maps Accept reads, and the race detector used to catch them
+// doing it at the same time.
+func TestRuntimeAcceptDuringStartIsSafe(t *testing.T) {
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	job := NewJob("accept-start").
+		AddSource("input", source).
+		AddSink("target", NewDiscardSink("target"), WithQueueSize(256)).
+		Connect("input", "target")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runtime := NewRuntime(job)
+	accepted := make(chan struct{})
+	go func() {
+		defer close(accepted)
+		for i := range 100 {
+			err := runtime.Accept(ctx, RecordEnvelope{Job: "accept-start", From: "peer", To: "target", Record: Data("k", i)})
+			if err != nil && !strings.Contains(err.Error(), "not running") {
+				t.Errorf("accept: %v", err)
+			}
+		}
+	}()
+	handle, err := runtime.Start(ctx)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	<-accepted
+	cancel()
+	if err := handle.Wait(); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+}
+
+// TestRuntimeAcceptShardsOnEnvelopeHashKey: a record routed here by a peer must
+// land on the shard this runtime would have picked for it, or the same key
+// ends up on different shards depending on who sent it. The envelope carries
+// the hash key of the edge it travelled on.
+func TestRuntimeAcceptShardsOnEnvelopeHashKey(t *testing.T) {
+	const shards = 4
+	blocked := make(chan struct{})
+	probeStarted := make(chan struct{})
+	seen := make(chan string, 4)
+	processor := NewProcessor("target", func(ctx context.Context, record Record, emit func(Record) error) error {
+		if record.Key == "probe" {
+			close(probeStarted)
+			<-blocked
+			return nil
+		}
+		seen <- record.Key
+		return nil
+	})
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	job := NewJob("accept-hash-key").
+		AddSource("input", source).
+		AddProcessor("target", processor, WithParallelism(shards)).
+		Connect("input", "target", WithEdgeMode(EdgeHash), WithHashKey("tenant"))
+
+	// A probe pins its shard: nothing else on that shard can be processed until
+	// it is released. "elsewhere" is a tenant whose shard differs from the
+	// probe's; "same" is one whose shard matches.
+	probeShard := shardHash("probe") % shards
+	elsewhere, same := "", ""
+	for i := range 100 {
+		tenant := fmt.Sprintf("tenant-%d", i)
+		switch shardHash(tenant) % shards {
+		case probeShard:
+			if same == "" {
+				same = tenant
+			}
+		default:
+			if elsewhere == "" {
+				elsewhere = tenant
+			}
+		}
+	}
+	if elsewhere == "" || same == "" {
+		t.Fatalf("could not find tenants on other/same shard as the probe (%q, %q)", elsewhere, same)
+	}
+	runtime := NewRuntime(job)
+	accept := func(key, tenant string) {
+		record := Data(key, 1)
+		record.Meta = map[string]string{"tenant": tenant}
+		if err := runtime.Accept(context.Background(), RecordEnvelope{Job: "accept-hash-key", From: "peer", To: "target", HashKey: "tenant", Record: record}); err != nil {
+			t.Fatalf("accept %s: %v", key, err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	handle, err := runtime.Start(ctx)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	accept("probe", "")
+	<-probeStarted
+
+	accept("other", elsewhere)
+	select {
+	case key := <-seen:
+		if key != "other" {
+			t.Fatalf("saw %q, want other", key)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a record for another tenant was held behind the probe: the envelope hash key was ignored")
+	}
+
+	accept("held", same)
+	select {
+	case key := <-seen:
+		t.Fatalf("%q was processed while the probe still blocked its shard", key)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(blocked)
+	cancel()
+	if err := handle.Wait(); err != nil {
+		t.Fatalf("wait: %v", err)
 	}
 }

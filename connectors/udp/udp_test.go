@@ -1,6 +1,7 @@
 package udp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -189,4 +190,138 @@ func freeUDPAddr(t *testing.T) string {
 	}
 	defer conn.Close()
 	return conn.LocalAddr().String()
+}
+
+// TestSinkRetriesAfterDialFailure pins C-15: a dial failure must expire, so a
+// transient resolve error does not disable the sink for the rest of the process.
+func TestSinkRetriesAfterDialFailure(t *testing.T) {
+	listener, err := net.ListenUDP("udp", mustResolveUDP(t, "127.0.0.1:0"))
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer listener.Close()
+
+	boom := errors.New("temporary resolve failure")
+	oldResolve := resolveUDPAddr
+	var attempts int
+	resolveUDPAddr = func(network, address string) (*net.UDPAddr, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, boom
+		}
+		return oldResolve(network, address)
+	}
+	defer func() { resolveUDPAddr = oldResolve }()
+
+	sink := NewSink("udp-sink", &SinkConfig{Addr: listener.LocalAddr().String(), DialRetryBackoff: 10 * time.Millisecond})
+	if err := sink.Consume(context.Background(), streamlet.Data("k", "hello")); !errors.Is(err, boom) {
+		t.Fatalf("first consume = %v, want %v", err, boom)
+	}
+	// Still inside the backoff: no second resolve, same error.
+	if err := sink.Consume(context.Background(), streamlet.Data("k", "hello")); !errors.Is(err, boom) {
+		t.Fatalf("second consume = %v, want the cached %v", err, boom)
+	}
+	if attempts != 1 {
+		t.Fatalf("resolve attempts = %d, want 1 inside the backoff", attempts)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err := sink.Consume(context.Background(), streamlet.Data("k", "hello"))
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, boom) {
+			t.Fatalf("consume = %v, want %v or nil", err, boom)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("sink never retried the dial")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if attempts < 2 {
+		t.Fatalf("resolve attempts = %d, want the dial to be retried", attempts)
+	}
+
+	buf := make([]byte, 32)
+	if err := listener.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	n, _, err := listener.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("read udp: %v", err)
+	}
+	if got, want := string(buf[:n]), "hello"; got != want {
+		t.Fatalf("payload = %q, want %q", got, want)
+	}
+	if err := sink.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// TestSinkKeepsSuccessfulSocket pins the other half of C-15: only the failure
+// expires, a working socket is still dialed once.
+func TestSinkKeepsSuccessfulSocket(t *testing.T) {
+	listener, err := net.ListenUDP("udp", mustResolveUDP(t, "127.0.0.1:0"))
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer listener.Close()
+
+	oldDial := dialUDP
+	var dials int
+	dialUDP = func(network string, laddr, raddr *net.UDPAddr) (*net.UDPConn, error) {
+		dials++
+		return oldDial(network, laddr, raddr)
+	}
+	defer func() { dialUDP = oldDial }()
+
+	sink := NewSink("udp-sink", &SinkConfig{Addr: listener.LocalAddr().String()})
+	for range 3 {
+		if err := sink.Consume(context.Background(), streamlet.Data("k", "hello")); err != nil {
+			t.Fatalf("consume: %v", err)
+		}
+	}
+	if dials != 1 {
+		t.Fatalf("dials = %d, want 1", dials)
+	}
+	if err := sink.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+// TestSinkDefaultEncoderWritesBytes pins C-16: a []byte payload goes out as
+// those bytes, not as its Go literal ("[1 2 3]").
+func TestSinkDefaultEncoderWritesBytes(t *testing.T) {
+	listener, err := net.ListenUDP("udp", mustResolveUDP(t, "127.0.0.1:0"))
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer listener.Close()
+
+	sink := NewSink("udp-sink", &SinkConfig{Addr: listener.LocalAddr().String()})
+	values := []any{[]byte{1, 2, 3}, "text"}
+	want := [][]byte{{1, 2, 3}, []byte("text")}
+	for i, value := range values {
+		if err := sink.Consume(context.Background(), streamlet.Data("k", value)); err != nil {
+			t.Fatalf("consume %d: %v", i, err)
+		}
+	}
+
+	buf := make([]byte, 64)
+	for i := range want {
+		if err := listener.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatalf("set deadline: %v", err)
+		}
+		n, _, err := listener.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("read %d: %v", i, err)
+		}
+		if !bytes.Equal(buf[:n], want[i]) {
+			t.Fatalf("datagram %d = %q, want %q", i, buf[:n], want[i])
+		}
+	}
+	if err := sink.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
 }

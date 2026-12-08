@@ -20,23 +20,21 @@ func NewMultiHandler(snapshotter MultiSnapshotter, opts ...Option) http.Handler 
 			http.Error(w, "metrics not configured", http.StatusServiceUnavailable)
 		})
 	}
-	return promhttp.HandlerFor(newMultiRegistry(snapshotter, opts...), promhttp.HandlerOpts{})
+	// ContinueOnError: one runtime that fails to report must not blank the whole
+	// scrape, which is what the default (HTTPErrorOnError) does.
+	return promhttp.HandlerFor(newMultiRegistry(snapshotter, opts...), promhttp.HandlerOpts{ErrorHandling: promhttp.ContinueOnError})
 }
 
 type multiCollector struct {
 	snapshotter MultiSnapshotter
 	opts        options
+	descs       collectorDescs
 }
 
 func newMultiRegistry(snapshotter MultiSnapshotter, opts ...Option) *prom.Registry {
-	cfg := options{}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	cfg := resolveOptions(opts)
 	registry := prom.NewRegistry()
-	registry.MustRegister(&multiCollector{snapshotter: snapshotter, opts: cfg})
+	registry.MustRegister(&multiCollector{snapshotter: snapshotter, opts: cfg, descs: newCollectorDescs(cfg)})
 	return registry
 }
 
@@ -44,10 +42,9 @@ func (c *multiCollector) Describe(ch chan<- *prom.Desc) {
 	if c == nil {
 		return
 	}
-	for _, snapshot := range c.snapshotter.Snapshots() {
-		collector := &collector{snapshotter: snapshotAdapter{snapshot: snapshot}, opts: c.opts}
-		collector.Describe(ch)
-	}
+	// The descriptors are identical for every runtime, so they are sent once
+	// rather than per snapshot.
+	(&collector{descs: c.descs}).Describe(ch)
 }
 
 func (c *multiCollector) Collect(ch chan<- prom.Metric) {
@@ -55,7 +52,7 @@ func (c *multiCollector) Collect(ch chan<- prom.Metric) {
 		return
 	}
 	for _, snapshot := range c.snapshotter.Snapshots() {
-		collector := &collector{snapshotter: snapshotAdapter{snapshot: snapshot}, opts: c.opts}
+		collector := &collector{snapshotter: snapshotAdapter{snapshot: snapshot}, opts: c.opts, descs: c.descs}
 		collector.Collect(ch)
 	}
 }

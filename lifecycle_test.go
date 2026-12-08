@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // lifecycleSink records the order of Consume/Flush/Close so the runtime contract
@@ -142,5 +143,54 @@ func TestRuntimeFlushesSinkAfterGracefulCancel(t *testing.T) {
 	events := strings.Join(sink.snapshot(), ",")
 	if !strings.Contains(events, "flush") || !strings.Contains(events, "close") {
 		t.Fatalf("events = %q, want flush and close after cancel", events)
+	}
+}
+
+// TestRuntimeEndOfInputFlushIsSkippedOnFailure: a window that never saw a
+// watermark still owes aggregates when its input ends, but not when the
+// pipeline failed — those would be partial, and the sink may already have
+// written them.
+func TestRuntimeEndOfInputFlushIsSkippedOnFailure(t *testing.T) {
+	boom := errors.New("processor exploded")
+	source := NewSource("input", func(ctx context.Context, emit func(Record) error) error {
+		if err := emit(DataAt("a", 1, time.Unix(1, 0))); err != nil {
+			return err
+		}
+		return emit(DataAt("b", 2, time.Unix(2, 0)))
+	})
+	gate := NewProcessor("gate", func(ctx context.Context, record Record, emit func(Record) error) error {
+		if record.Key == "b" {
+			return boom
+		}
+		return emit(record)
+	})
+	window := NewTumblingWindow("sum", time.Minute, 0, func(_ context.Context, state WindowState) (Record, error) {
+		return DataAt(state.Key, len(state.Records), state.End), nil
+	})
+	var mu sync.Mutex
+	var got []Record
+	sink := NewSink("collect", func(ctx context.Context, record Record) error {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, record.Clone())
+		return nil
+	})
+	job := NewJob("end-of-input-failure").
+		AddSource("input", source).
+		AddProcessor("gate", gate).
+		AddProcessor("sum", window).
+		AddSink("collect", sink).
+		Connect("input", "gate").
+		Connect("gate", "sum").
+		Connect("sum", "collect")
+
+	err := NewRuntime(job).Run(context.Background())
+	if !errors.Is(err, boom) {
+		t.Fatalf("run = %v, want %v", err, boom)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 0 {
+		t.Fatalf("window emitted %#v after the pipeline failed, want nothing", got)
 	}
 }

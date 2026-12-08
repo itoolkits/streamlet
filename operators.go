@@ -2,9 +2,25 @@ package streamlet
 
 import (
 	"context"
+	"fmt"
+	"reflect"
 	"sort"
 	"sync"
 )
+
+// typedValue asserts a record's value to the type a generic operator was built
+// for. A mismatch is an error, not a silent drop: a schema change upstream used
+// to make records vanish without a trace while the pipeline kept reporting
+// healthy.
+func typedValue[T any](name string, record Record) (T, error) {
+	value, ok := record.Value.(T)
+	if !ok {
+		var zero T
+		return zero, fmt.Errorf("streamlet: processor %q got %T for key %q, want %s",
+			name, record.Value, record.Key, reflect.TypeOf((*T)(nil)).Elem())
+	}
+	return value, nil
+}
 
 type KV[K, V any] struct {
 	K K `json:"key"`
@@ -47,9 +63,9 @@ func KeyBy[T any](name string, fn KeySelector[T]) Processor {
 		if record.Kind != KindData {
 			return emit(record)
 		}
-		value, ok := record.Value.(T)
-		if !ok {
-			return nil
+		value, err := typedValue[T](name, record)
+		if err != nil {
+			return err
 		}
 		clone := record.Clone()
 		clone.Key = fn(value)
@@ -97,9 +113,9 @@ func ReduceValues[T any](name string, zero T, fn ReduceFunc[T]) Processor {
 		if record.Kind != KindData {
 			return emit(record)
 		}
-		value, ok := record.Value.(T)
-		if !ok {
-			return nil
+		value, err := typedValue[T](name, record)
+		if err != nil {
+			return err
 		}
 		key := record.Key
 		shard := state.shard(key)

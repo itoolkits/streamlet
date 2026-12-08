@@ -156,8 +156,9 @@ func TestShutdownStopsRuntimesAndRefusesStarts(t *testing.T) {
 }
 
 // TestStopClusterIsBoundedByContext pins that a node dawdling on the way out
-// cannot pin the caller: the entry is unregistered first, so the stop reports the
-// deadline instead of blocking on Wait forever.
+// cannot pin the caller: the stop reports the deadline instead of blocking on
+// Wait forever. The runtime stays registered, because it is still draining and
+// still needs to be visible and stoppable.
 func TestStopClusterIsBoundedByContext(t *testing.T) {
 	repo := NewMemoryRepository()
 	cluster := testCluster()
@@ -188,11 +189,22 @@ func TestStopClusterIsBoundedByContext(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("stop = %v, want a deadline error", err)
 	}
-	// Even on the timeout path the runtime is gone from the registry.
-	if _, ok := engine.Snapshot(cluster.ID); ok {
-		t.Fatal("snapshot still reports a runtime after a timed-out stop")
+	// On the timeout path the runtime is still draining, so it must stay listed
+	// rather than become an orphan no request can reach.
+	if _, ok := engine.Snapshot(cluster.ID); !ok {
+		t.Fatal("snapshot lost the runtime that is still draining after a timed-out stop")
 	}
+	// Once it ends, a second stop succeeds and removes it.
 	close(released)
+	if err := engine.StopCluster(t.Context(), cluster.ID); err != nil {
+		t.Fatalf("second stop: %v", err)
+	}
+	if _, ok := engine.Snapshot(cluster.ID); ok {
+		t.Fatal("snapshot still reports a runtime after it stopped")
+	}
+	if err := engine.StopCluster(t.Context(), cluster.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("third stop = %v, want ErrNotFound", err)
+	}
 }
 
 // TestSnapshotRaceWithStartStop exercises the readers against the writers: the

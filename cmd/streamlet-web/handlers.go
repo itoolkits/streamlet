@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"html/template"
+	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -14,20 +14,21 @@ import (
 type App struct {
 	repo           Repository
 	engine         *Engine
-	tpl            *template.Template
 	security       SecurityOptions
 	readinessCheck ReadinessCheck
 	metricsHandler http.Handler
+	audit          *auditLog
 }
 
 func NewApp(repo Repository, engine *Engine, opts ...AppOption) *App {
-	app := &App{repo: repo, engine: engine, tpl: template.Must(template.New("index").Parse(indexHTML))}
+	app := &App{repo: repo, engine: engine}
 	for _, opt := range opts {
 		opt(app)
 	}
 	if app.readinessCheck == nil {
 		app.readinessCheck = func(context.Context) error { return nil }
 	}
+	app.audit = newAuditLog(app.security.Logger)
 	return app
 }
 
@@ -39,6 +40,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("/api/rules", a.handleRules)
 	mux.HandleFunc("/api/rules/", a.handleRule)
 	mux.HandleFunc("/api/runtime", a.handleRuntime)
+	mux.HandleFunc("/api/audit", a.handleAudit)
 	mux.HandleFunc("/healthz", a.handleHealth)
 	mux.HandleFunc("/readyz", a.handleReady)
 	mux.HandleFunc("/metrics", a.handleMetrics)
@@ -56,12 +58,12 @@ func (a *App) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	// The page ships its own inline <style>/<script> and talks only to itself, so
-	// a self+inline policy is the tightest CSP that still works and it blocks any
-	// injected external script or form target.
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	// the policy pins those two blocks by hash instead of allowing 'unsafe-inline':
+	// nothing else can run a script or a style, and no form can post elsewhere.
+	w.Header().Set("Content-Security-Policy", indexCSP)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	_ = a.tpl.Execute(w, map[string]any{"Title": "Streamlet Web"})
+	_, _ = io.WriteString(w, indexHTML)
 }
 
 func (a *App) handleClusters(w http.ResponseWriter, r *http.Request) {
@@ -83,6 +85,7 @@ func (a *App) handleClusters(w http.ResponseWriter, r *http.Request) {
 			writeRepositoryError(w, err)
 			return
 		}
+		r = withAuditNote(r, saved.ID, "")
 		writeJSON(w, http.StatusCreated, saved.Redacted())
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -95,12 +98,28 @@ func (a *App) handleCluster(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// The two collection-level POSTs sit under /api/clusters/ so they share the
+	// prefix, and neither can collide with a cluster: creating a cluster is
+	// POST /api/clusters, and every other method on /api/clusters/{id} still
+	// addresses a cluster whose id happens to be "bulk" or "test".
+	if len(parts) == 1 && parts[0] == "bulk" && r.Method == http.MethodPost {
+		a.handleClustersBulk(w, r)
+		return
+	}
+	if len(parts) == 1 && parts[0] == "test" && r.Method == http.MethodPost {
+		a.handleClusterConfigTest(w, r)
+		return
+	}
 	id := parts[0]
 	if !validID(w, r, id) {
 		return
 	}
 	if len(parts) == 3 && parts[1] == "runtime" && parts[2] == "detail" {
 		a.handleClusterRuntimeDetail(w, r, id)
+		return
+	}
+	if len(parts) == 3 && parts[1] == "runtime" && parts[2] == "history" {
+		a.handleClusterTrafficHistory(w, r, id)
 		return
 	}
 	if len(parts) == 2 {
@@ -135,7 +154,7 @@ func (a *App) handleCluster(w http.ResponseWriter, r *http.Request) {
 		// so the response shape does not change for existing clients.
 		response := clusterResponse{ClusterConfig: saved.Redacted()}
 		if err := a.restartIfRunning(r.Context(), id); err != nil {
-			response.RestartError = publicMessage(err)
+			response.RestartError = restartMessage(err)
 		}
 		writeJSON(w, http.StatusOK, response)
 	case http.MethodDelete:
@@ -168,7 +187,10 @@ func (a *App) handleClusterAction(w http.ResponseWriter, r *http.Request, id, ac
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "started"})
 	case "stop":
-		if err := a.engine.StopCluster(r.Context(), id); err != nil && !errors.Is(err, ErrNotFound) {
+		// ErrNotFound is a 404, not a success: "was not running" and "stopped"
+		// are different answers, and a client that retries on failure has to be
+		// able to tell them apart.
+		if err := a.engine.StopCluster(r.Context(), id); err != nil {
 			writeEngineError(w, err)
 			return
 		}
@@ -190,9 +212,44 @@ func (a *App) handleClusterAction(w http.ResponseWriter, r *http.Request, id, ac
 			return
 		}
 		writeJSON(w, http.StatusOK, snapshot)
+	case "test":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		cluster, err := a.repo.GetCluster(r.Context(), id)
+		if err != nil {
+			writeRepositoryError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, a.engine.TestConnection(r.Context(), cluster))
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// handleClusterConfigTest checks a configuration that has not been saved yet,
+// which is the point: the answer tells the operator whether Kafka and Doris are
+// reachable before anything is stored or started. An empty password means "the
+// one already stored for this id", exactly as it does on save.
+func (a *App) handleClusterConfigTest(w http.ResponseWriter, r *http.Request) {
+	var cluster ClusterConfig
+	if !decodeJSON(w, r, &cluster) {
+		return
+	}
+	cluster.Normalize(time.Now())
+	if cluster.DorisPassword == "" && cluster.ID != "" {
+		if stored, err := a.repo.GetCluster(r.Context(), cluster.ID); err == nil {
+			cluster.DorisPassword = stored.DorisPassword
+		}
+	}
+	// The same validation a save goes through, so the probe cannot be used to
+	// reach an address a saved cluster would have been refused.
+	if err := cluster.Validate(); err != nil {
+		writeRepositoryError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, a.engine.TestConnection(r.Context(), cluster))
 }
 
 func (a *App) handleRules(w http.ResponseWriter, r *http.Request) {
@@ -216,8 +273,9 @@ func (a *App) handleRules(w http.ResponseWriter, r *http.Request) {
 		}
 		response := ruleResponse{Rule: saved}
 		if err := a.restartIfRunning(r.Context(), saved.ClusterID); err != nil {
-			response.RestartError = publicMessage(err)
+			response.RestartError = restartMessage(err)
 		}
+		r = withAuditNote(r, saved.ID, "")
 		writeJSON(w, http.StatusCreated, response)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -226,6 +284,10 @@ func (a *App) handleRules(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleRule(w http.ResponseWriter, r *http.Request) {
 	parts := pathParts(strings.TrimPrefix(r.URL.Path, "/api/rules/"))
+	if len(parts) == 1 && parts[0] == "bulk" && r.Method == http.MethodPost {
+		a.handleRulesBulk(w, r)
+		return
+	}
 	if len(parts) != 1 {
 		http.NotFound(w, r)
 		return
@@ -255,7 +317,7 @@ func (a *App) handleRule(w http.ResponseWriter, r *http.Request) {
 		}
 		response := ruleResponse{Rule: saved}
 		if err := a.restartIfRunning(r.Context(), saved.ClusterID); err != nil {
-			response.RestartError = publicMessage(err)
+			response.RestartError = restartMessage(err)
 		}
 		writeJSON(w, http.StatusOK, response)
 	case http.MethodDelete:
@@ -270,7 +332,7 @@ func (a *App) handleRule(w http.ResponseWriter, r *http.Request) {
 		}
 		response := map[string]string{"status": "deleted"}
 		if err := a.restartIfRunning(r.Context(), rule.ClusterID); err != nil {
-			response["restartError"] = publicMessage(err)
+			response["restartError"] = restartMessage(err)
 		}
 		writeJSON(w, http.StatusOK, response)
 	default:
@@ -304,18 +366,6 @@ func (a *App) handleClusterRuntimeDetail(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusOK, detail)
 }
 
-func (a *App) restartIfRunning(ctx context.Context, clusterID string) error {
-	if _, ok := a.engine.Snapshot(clusterID); !ok {
-		return nil
-	}
-	// Detach from the request: once the config is stored the restart has to finish
-	// on its own budget, otherwise a browser that navigates away mid-request leaves
-	// the cluster running the previous rules with no one left to retry.
-	restartCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	return a.engine.RestartCluster(restartCtx, clusterID)
-}
-
 // clusterResponse and ruleResponse inline the saved object so the JSON stays flat
 // for existing clients, and add restartError for the "config saved but the running
 // pipeline could not pick it up" case, which used to be silently dropped.
@@ -334,7 +384,20 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dest any) bool {
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dest); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return false
+		}
 		writeError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	// One JSON document per request: without this, "{...}{...}" or a trailing
+	// "garbage" was accepted and the extra content silently ignored, which hides
+	// a client bug until it shows up as a field that never took effect.
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "request body must contain a single JSON object")
 		return false
 	}
 	return true
@@ -355,10 +418,17 @@ func writeRepositoryError(w http.ResponseWriter, err error) {
 
 // writeEngineError is the same mapping for lifecycle calls, plus the two states
 // that are conflicts rather than bad requests: a cluster that refused to stop in
-// time and an engine that is already draining.
+// time and an engine that is already draining. A failure to reach Kafka or Doris
+// is answered as a gateway error with the reason (connection refused, timed
+// out, ...) rather than the generic 500: it is the most common way a start goes
+// wrong, and "internal error" told the operator nothing they could act on.
 func writeEngineError(w http.ResponseWriter, err error) {
 	if errors.Is(err, ErrEngineClosed) || errors.Is(err, context.DeadlineExceeded) {
 		writeError(w, http.StatusConflict, publicMessage(err))
+		return
+	}
+	if reason, ok := connectionFailure(err); ok {
+		writeError(w, http.StatusBadGateway, "could not reach an external service: "+reason)
 		return
 	}
 	writeError(w, statusFor(err), publicMessage(err))
@@ -390,6 +460,16 @@ func publicMessage(err error) string {
 	default:
 		return "internal error"
 	}
+}
+
+// restartMessage is the text for a restartError: the configuration was stored
+// but the running pipeline could not be restarted. A connection failure is the
+// usual cause and gets the same readable reason a failed start gets.
+func restartMessage(err error) string {
+	if reason, ok := connectionFailure(err); ok {
+		return "could not reach an external service: " + reason
+	}
+	return publicMessage(err)
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {

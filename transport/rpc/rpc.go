@@ -5,6 +5,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	stdrpc "net/rpc"
 	"sync"
@@ -40,6 +41,19 @@ type RuntimeAccepter interface {
 type Server struct {
 	Runtime RuntimeAccepter
 	server  *stdrpc.Server
+	// MaxConns bounds how many connections Serve keeps open at once. A connection
+	// accepted while the server is at the limit is closed immediately; zero means
+	// unlimited.
+	MaxConns int
+
+	mu       sync.Mutex
+	listener net.Listener
+	conns    map[net.Conn]struct{}
+	closing  bool
+	// served counts the connection goroutines, so Shutdown can wait for them. It is
+	// incremented under mu, before closing can be set, so Wait cannot race it.
+	served       sync.WaitGroup
+	shutdownOnce sync.Once
 }
 
 // NewServer registers the accept service. A registration failure means net/rpc
@@ -52,17 +66,106 @@ func NewServer(runtime RuntimeAccepter) *Server {
 	if err := server.RegisterName("GoStream", &service{runtime: runtime}); err != nil {
 		panic(fmt.Sprintf("streamlet rpc: registering the accept service: %v", err))
 	}
-	return &Server{Runtime: runtime, server: server}
+	return &Server{Runtime: runtime, server: server, conns: make(map[net.Conn]struct{})}
 }
 
+// Serve accepts connections until Shutdown is called or the listener fails. It
+// returns nil after Shutdown, and the listener's own error otherwise — closing
+// the listener is not a shutdown, and the connections already accepted keep
+// serving until Shutdown closes them too.
 func (s *Server) Serve(listener net.Listener) error {
+	if !s.start(listener) {
+		_ = listener.Close()
+		return nil
+	}
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
+			if s.shuttingDown() {
+				return nil
+			}
 			return err
 		}
-		go s.server.ServeConn(conn)
+		if !s.track(conn) {
+			_ = conn.Close()
+			continue
+		}
+		go func() {
+			defer s.untrack(conn)
+			s.server.ServeConn(conn)
+		}()
 	}
+}
+
+// Shutdown stops accepting, closes the listener and every connection this server
+// is serving, and waits for their goroutines to finish. A call in flight on a
+// closed connection returns an error rather than hanging. It is safe to call more
+// than once and from several goroutines: every caller waits for the same drain.
+func (s *Server) Shutdown() {
+	s.shutdownOnce.Do(func() {
+		s.mu.Lock()
+		s.closing = true
+		listener := s.listener
+		conns := make([]net.Conn, 0, len(s.conns))
+		for conn := range s.conns {
+			conns = append(conns, conn)
+		}
+		s.mu.Unlock()
+
+		if listener != nil {
+			_ = listener.Close()
+		}
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	})
+	// track refuses new connections once closing is set, so the counter only goes
+	// down from here.
+	s.served.Wait()
+}
+
+// start records the listener Serve is running on, or reports false when the
+// server is already shutting down.
+func (s *Server) start(listener net.Listener) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return false
+	}
+	s.listener = listener
+	return true
+}
+
+// track claims a connection, or reports false when the server is shutting down or
+// already at MaxConns.
+func (s *Server) track(conn net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return false
+	}
+	if s.MaxConns > 0 && len(s.conns) >= s.MaxConns {
+		return false
+	}
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]struct{})
+	}
+	s.conns[conn] = struct{}{}
+	s.served.Add(1)
+	return true
+}
+
+func (s *Server) untrack(conn net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.mu.Unlock()
+	s.served.Done()
+}
+
+func (s *Server) shuttingDown() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closing
 }
 
 type service struct {
@@ -167,13 +270,37 @@ func (p *ClientPool) Send(ctx context.Context, instance cluster.ServiceInstance,
 	}()
 	select {
 	case <-ctx.Done():
-		p.drop(addr, entry)
+		// The caller gave up, which says nothing about the connection: net/rpc keeps
+		// the call alive on its own goroutine and the multiplexed connection is
+		// still serving every other sender on it. Tearing it down here failed all of
+		// them with ErrShutdown, so only a connection that is already broken is
+		// dropped.
+		if err := peek(done); IsConnectionError(err) {
+			p.drop(addr, entry)
+		}
 		return ctx.Err()
 	case err := <-done:
-		if err != nil {
+		// An application-level error — the remote runtime refusing this record — is
+		// the connection working as intended, and so is a timeout on the caller's
+		// side. Only a transport failure means the pooled connection is no longer
+		// usable.
+		if IsConnectionError(err) {
 			p.drop(addr, entry)
 		}
 		return err
+	}
+}
+
+// peek reports what a call that has not returned yet already knows. net/rpc keeps
+// the call running after the caller gives up, so a connection that died while the
+// caller was waiting is still recognisable here — and only that, since a call that
+// simply has not answered yet leaves the channel empty.
+func peek(done <-chan error) error {
+	select {
+	case err := <-done:
+		return err
+	default:
+		return nil
 	}
 }
 
@@ -294,5 +421,24 @@ var ErrShutdown = stdrpc.ErrShutdown
 // IsConnectionError reports whether err means the connection failed rather than the
 // remote runtime refusing the record.
 func IsConnectionError(err error) bool {
-	return errors.Is(err, ErrShutdown) || errors.Is(err, net.ErrClosed)
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrShutdown) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	// A peer that went away mid-call surfaces as the read loop hitting EOF on the
+	// connection, and a half-closed socket as an unexpected EOF. Neither is
+	// wrapped in anything of net/rpc's own, so they have to be named here.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	// A net.Error that is not a timeout is the transport failing (connection reset,
+	// broken pipe, ...). A timeout one is a slow or wedged peer: the connection is
+	// still open and other senders may still be getting answers on it.
+	var netErr net.Error
+	if errors.As(err, &netErr) && !netErr.Timeout() {
+		return true
+	}
+	return false
 }

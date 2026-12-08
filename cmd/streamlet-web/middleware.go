@@ -43,6 +43,7 @@ func (a *App) secure(next http.Handler) http.Handler {
 	handler = a.enforceOrigin(handler)
 	handler = a.authenticate(handler)
 	handler = a.logRequests(handler)
+	handler = a.auditRequests(handler)
 	return handler
 }
 
@@ -52,7 +53,7 @@ func (a *App) authenticate(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		token := bearerToken(r.Header.Get("Authorization"))
 		// Constant-time compare so a wrong token cannot be recovered by timing.
 		if subtle.ConstantTimeCompare([]byte(token), []byte(a.security.AuthToken)) != 1 {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="streamlet"`)
@@ -61,6 +62,19 @@ func (a *App) authenticate(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// bearerToken extracts the credential from an Authorization header. RFC 7235
+// makes the scheme case-insensitive, so "bearer <token>" is as valid as
+// "Bearer <token>"; comparing the prefix literally turned a working client into
+// a 401 that looked like a wrong token.
+func bearerToken(header string) string {
+	header = strings.TrimSpace(header)
+	scheme, rest, found := strings.Cut(header, " ")
+	if !found || !strings.EqualFold(scheme, "Bearer") {
+		return ""
+	}
+	return strings.TrimSpace(rest)
 }
 
 // enforceOrigin is the CSRF guard. Cookies are not used, but a browser will
@@ -111,6 +125,13 @@ func (a *App) originAllowed(r *http.Request) bool {
 
 func (a *App) limitBody(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A declared length over the cap is refused before anything is read; a
+		// chunked body has no length to check and is caught by the reader, which
+		// decodeJSON turns into the same 413.
+		if r.ContentLength > MaxRequestBody {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
 		if r.Body != nil {
 			r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBody)
 		}

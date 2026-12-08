@@ -3,19 +3,33 @@ package cluster
 import (
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 )
+
+// maxCachedRings bounds how many distinct instance sets a partitioner keeps rings
+// for. A router that alternates between two or three services must not rebuild a
+// ring on every record, but a process that sees thousands of distinct sets over
+// its lifetime must not keep them all either.
+const maxCachedRings = 8
 
 type ConsistentHashPartitioner struct {
 	Replicas int
 	next     atomic.Uint64
-	// ring holds the last ring that was built. Pick is called once per record, and
-	// rebuilding the ring there meant hashing Replicas × len(instances) freshly
-	// formatted strings and sorting the result — for 64 replicas and 10 instances,
-	// 640 allocations and an O(n log n) sort per record. The instance set changes
-	// only when the registry does, so the ring is rebuilt only when a fingerprint
-	// of that set changes.
-	ring atomic.Pointer[hashRing]
+	// rings caches one ring per instance-set fingerprint. Pick is called once per
+	// record, and rebuilding the ring there meant hashing Replicas × len(instances)
+	// freshly formatted strings and sorting the result — for 64 replicas and 10
+	// instances, 640 allocations and an O(n log n) sort per record. The instance
+	// set changes only when the registry does, so a ring is reused until the
+	// fingerprint of the set changes.
+	//
+	// rings is the read path: an atomic pointer to a map that is never mutated in
+	// place. last is the fingerprint most recently used, so a steady workload of
+	// one service skips the map lookup entirely.
+	rings atomic.Pointer[map[ringFingerprint]*hashRing]
+	last  atomic.Pointer[hashRing]
+
+	mu sync.Mutex
 }
 
 func NewConsistentHashPartitioner(replicas int) *ConsistentHashPartitioner {
@@ -46,19 +60,59 @@ func (p *ConsistentHashPartitioner) replicas() int {
 	return 64
 }
 
-// ringFor returns a ring for instances, reusing the cached one when the instance
-// set is unchanged. Two callers racing on a changed set both build, and the last
-// one to store wins; either ring is correct, so that costs a little work rather
-// than needing a lock on the read path.
+// ringFor returns a ring for instances, reusing a cached one when the instance
+// set is unchanged. Rings are cached per fingerprint rather than in a single
+// slot: a router that picks alternately for two services used to rebuild on every
+// call, because each service invalidated the other's ring. Two callers racing on
+// a set nobody has cached both build, and the last one to store wins; either ring
+// is correct, so that costs a little work rather than needing a lock on the read
+// path.
 func (p *ConsistentHashPartitioner) ringFor(instances []ServiceInstance) *hashRing {
 	replicas := p.replicas()
 	print := fingerprint(instances, replicas)
-	if cached := p.ring.Load(); cached != nil && cached.fingerprint == print {
+	if cached := p.last.Load(); cached != nil && cached.fingerprint == print {
 		return cached
 	}
+	if rings := p.rings.Load(); rings != nil {
+		if cached, ok := (*rings)[print]; ok {
+			p.last.Store(cached)
+			return cached
+		}
+	}
+	return p.buildAndStore(instances, replicas, print)
+}
+
+func (p *ConsistentHashPartitioner) buildAndStore(instances []ServiceInstance, replicas int, print ringFingerprint) *hashRing {
 	ring := buildRing(instances, replicas, print)
-	p.ring.Store(ring)
+	p.mu.Lock()
+	// Copy the retained entries into a fresh map and publish it. The published map
+	// is never mutated again, so a reader holding the previous one is safe without
+	// a lock. The cache is a bounded map rather than an LRU: the working set is a
+	// handful of services, so dropping the oldest entries is all an LRU would buy.
+	next := make(map[ringFingerprint]*hashRing, maxCachedRings)
+	if current := p.rings.Load(); current != nil {
+		for key, value := range *current {
+			if len(next) >= maxCachedRings-1 {
+				break
+			}
+			next[key] = value
+		}
+	}
+	next[print] = ring
+	p.rings.Store(&next)
+	p.mu.Unlock()
+	p.last.Store(ring)
 	return ring
+}
+
+// cachedRings reports how many rings the cache currently holds.
+func (p *ConsistentHashPartitioner) cachedRings() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if rings := p.rings.Load(); rings != nil {
+		return len(*rings)
+	}
+	return 0
 }
 
 // ringFingerprint identifies an instance set independently of the order it was
@@ -69,6 +123,12 @@ type ringFingerprint struct {
 	replicas int
 	sum      uint64
 	xor      uint64
+}
+
+// String makes a fingerprint printable in test failures.
+func (f ringFingerprint) String() string {
+	return "ring{count:" + strconv.Itoa(f.count) + " replicas:" + strconv.Itoa(f.replicas) +
+		" sum:" + strconv.FormatUint(f.sum, 16) + " xor:" + strconv.FormatUint(f.xor, 16) + "}"
 }
 
 func fingerprint(instances []ServiceInstance, replicas int) ringFingerprint {

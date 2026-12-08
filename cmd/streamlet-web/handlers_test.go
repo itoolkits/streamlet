@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -109,4 +110,77 @@ func requestJSON(t *testing.T, handler http.Handler, method, path, body string) 
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	return rec
+}
+
+// TestDecodeJSONRejectsTrailingContent pins one JSON document per request:
+// "{...}{...}" used to be accepted with the second object silently ignored.
+func TestDecodeJSONRejectsTrailingContent(t *testing.T) {
+	repo := NewMemoryRepository()
+	app := NewApp(repo, NewEngine(repo, nil, nil)).Routes()
+	valid := `{"id":"cluster-1","name":"prod","kafkaBrokers":["127.0.0.1:9092"],"kafkaTopics":["metric-test-1"],"kafkaConsumerGroup":"streamlet","dorisFEURL":"http://doris","dorisDatabase":"ods","dorisTable":"metrics","enabled":true}`
+	for _, body := range []string{valid + `{"name":"second"}`, valid + ` garbage`, valid + `{}`} {
+		resp := requestJSON(t, app, http.MethodPost, "/api/clusters", body)
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("POST %q = %d, want 400", body[len(valid):], resp.Code)
+		}
+	}
+	if resp := requestJSON(t, app, http.MethodPost, "/api/clusters", valid+"\n"); resp.Code != http.StatusCreated {
+		t.Fatalf("valid POST = %d, body = %s", resp.Code, resp.Body.String())
+	}
+}
+
+// TestBodyIDsAreValidated pins that an ID from the body gets the same shape
+// check as one from the URL: it is stored, and later used to build URLs.
+func TestBodyIDsAreValidated(t *testing.T) {
+	repo := NewMemoryRepository()
+	cluster := testCluster()
+	if _, err := repo.SaveCluster(t.Context(), cluster); err != nil {
+		t.Fatalf("save cluster: %v", err)
+	}
+	app := NewApp(repo, NewEngine(repo, nil, nil)).Routes()
+
+	clusterBody := `{"id":%q,"name":"prod","kafkaBrokers":["127.0.0.1:9092"],"kafkaTopics":["metric-test-1"],"kafkaConsumerGroup":"streamlet","dorisFEURL":"http://doris","dorisDatabase":"ods","dorisTable":"metrics","enabled":true}`
+	for _, id := range []string{"a b", "a/b", "a.b", "a\nb", strings.Repeat("x", 129)} {
+		resp := requestJSON(t, app, http.MethodPost, "/api/clusters", fmt.Sprintf(clusterBody, id))
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("POST cluster with id %q = %d, want 400", id, resp.Code)
+		}
+	}
+	ruleBody := `{"id":%q,"clusterID":"cluster-1","name":"raw","metrics":["inbps"],"writeMode":"direct","enabled":true}`
+	for _, id := range []string{"a b", "a/b", "a.b"} {
+		resp := requestJSON(t, app, http.MethodPost, "/api/rules", fmt.Sprintf(ruleBody, id))
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("POST rule with id %q = %d, want 400", id, resp.Code)
+		}
+	}
+	// A rule cannot point at a cluster ID that could never appear in a URL.
+	resp := requestJSON(t, app, http.MethodPost, "/api/rules", `{"clusterID":"cluster 1","name":"raw","metrics":["inbps"],"writeMode":"direct","enabled":true}`)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("POST rule with clusterID %q = %d, want 400", "cluster 1", resp.Code)
+	}
+	// An omitted ID is still generated server-side.
+	resp = requestJSON(t, app, http.MethodPost, "/api/rules", `{"clusterID":"cluster-1","name":"raw","metrics":["inbps"],"writeMode":"direct","enabled":true}`)
+	if resp.Code != http.StatusCreated {
+		t.Fatalf("POST rule without id = %d, body = %s", resp.Code, resp.Body.String())
+	}
+}
+
+// TestStopOfStoppedClusterIsNotFound pins that "was not running" is not
+// reported as "stopped": a client that retries on failure has to tell them apart.
+func TestStopOfStoppedClusterIsNotFound(t *testing.T) {
+	repo := NewMemoryRepository()
+	cluster := testCluster()
+	if _, err := repo.SaveCluster(t.Context(), cluster); err != nil {
+		t.Fatalf("save cluster: %v", err)
+	}
+	app := NewApp(repo, NewEngine(repo, nil, nil)).Routes()
+	resp := requestJSON(t, app, http.MethodPost, "/api/clusters/cluster-1/stop", "")
+	if resp.Code != http.StatusNotFound {
+		t.Fatalf("stop of a stopped cluster = %d, want 404, body = %s", resp.Code, resp.Body.String())
+	}
+	// Deleting a cluster that is not running stays idempotent.
+	resp = requestJSON(t, app, http.MethodDelete, "/api/clusters/cluster-1", "")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("delete = %d, body = %s", resp.Code, resp.Body.String())
+	}
 }

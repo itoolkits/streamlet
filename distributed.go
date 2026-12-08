@@ -16,6 +16,10 @@ type RecordEnvelope struct {
 	From    string `json:"from"`
 	To      string `json:"to"`
 	Service string `json:"service,omitempty"`
+	// HashKey is the hash key of the edge the record travels on. The receiving
+	// runtime shards on it, so a record that was sent across the network lands on
+	// the same shard it would have landed on had the target been local.
+	HashKey string `json:"hashKey,omitempty"`
 	Record  Record `json:"record"`
 }
 

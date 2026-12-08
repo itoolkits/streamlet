@@ -707,7 +707,7 @@ instance := cluster.ServiceInstance{
 }
 ```
 
-聚合器会优先使用 `Meta["metrics_url"]`，其次使用 `Meta["metrics_addr"]` + `MetricsPath`，最后使用 `Address` + `MetricsPath`。它适合开发、演示和小集群；生产大规模部署仍建议使用 Prometheus 原生服务发现或 federation。
+聚合器会优先使用 `Meta["metrics_url"]`，其次使用 `Meta["metrics_addr"]` + `MetricsPath`，最后使用 `Address` + `MetricsPath`。实例注册信息属于不可信输入，所以目标地址必须是 `http`/`https`，且默认拒绝回环、链路本地、未指定与多播地址（上面的 `127.0.0.1` 示例需要 `AllowedHosts: []string{"127.0.0.1"}`）；私网地址默认允许，可用 `DenyPrivate` 关闭。单实例响应体上限 `MaxBodyBytes`（默认 8 MiB），并发抓取上限 `MaxConcurrency`（默认 8），每个实例受 `Timeout` 约束。它适合开发、演示和小集群；生产大规模部署仍建议使用 Prometheus 原生服务发现或 federation。
 
 ## 测试
 

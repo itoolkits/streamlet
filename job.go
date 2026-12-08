@@ -50,6 +50,10 @@ type Source interface {
 	Run(ctx context.Context, emit func(Record) error) error
 }
 
+// Processor transforms a record. Control records (watermarks, barriers) reach
+// Process as well, and a processor must pass them on to emit unless it means to
+// stop time: the nodes downstream rely on them to trigger windows and to take
+// checkpoints. A sink may act on the checkpoint meta of a barrier.
 type Processor interface {
 	Name() string
 	Process(ctx context.Context, record Record, emit func(Record) error) error
@@ -132,6 +136,7 @@ func NewJob(name string) *Job {
 }
 
 func (j *Job) AddSource(name string, source Source, opts ...NodeOption) *Job {
+	name = strings.TrimSpace(name)
 	j.addNode(name, NodeSource, opts...)
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -140,6 +145,7 @@ func (j *Job) AddSource(name string, source Source, opts ...NodeOption) *Job {
 }
 
 func (j *Job) AddProcessor(name string, processor Processor, opts ...NodeOption) *Job {
+	name = strings.TrimSpace(name)
 	j.addNode(name, NodeProcessor, opts...)
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -148,6 +154,7 @@ func (j *Job) AddProcessor(name string, processor Processor, opts ...NodeOption)
 }
 
 func (j *Job) AddSink(name string, sink Sink, opts ...NodeOption) *Job {
+	name = strings.TrimSpace(name)
 	j.addNode(name, NodeSink, opts...)
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -231,7 +238,7 @@ func (j *Job) Validate() error {
 		switch node.Kind {
 		case NodeSource:
 			source, ok := j.sources[name]
-			if !ok {
+			if !ok || source == nil {
 				return fmt.Errorf("source %q missing implementation", name)
 			}
 			if err := validateComponent(source); err != nil {
@@ -239,7 +246,7 @@ func (j *Job) Validate() error {
 			}
 		case NodeProcessor:
 			processor, ok := j.processors[name]
-			if !ok {
+			if !ok || processor == nil {
 				return fmt.Errorf("processor %q missing implementation", name)
 			}
 			if err := validateComponent(processor); err != nil {
@@ -247,7 +254,7 @@ func (j *Job) Validate() error {
 			}
 		case NodeSink:
 			sink, ok := j.sinks[name]
-			if !ok {
+			if !ok || sink == nil {
 				return fmt.Errorf("sink %q missing implementation", name)
 			}
 			if err := validateComponent(sink); err != nil {
@@ -284,6 +291,12 @@ func (j *Job) Validate() error {
 		}
 		if node.Kind == NodeSink && len(outgoing[name]) > 0 {
 			return fmt.Errorf("sink %q cannot have outgoing edges", name)
+		}
+		// A processor or sink nobody feeds never has its inbox closed: the runtime
+		// closes an inbox when the last incoming edge is done, and "no incoming
+		// edge" is never done. Left unchecked it hangs Run forever.
+		if node.Kind != NodeSource && incoming[name] == 0 {
+			return fmt.Errorf("%s %q has no incoming edge; connect a node to it or remove it", node.Kind, name)
 		}
 	}
 

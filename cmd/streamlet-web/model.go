@@ -1,12 +1,38 @@
 package main
 
 import (
+	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	streamlet "github.com/itoolkits/streamlet"
+	"github.com/itoolkits/streamlet/connectors/doris"
+	"github.com/itoolkits/streamlet/internal/safeurl"
 )
+
+// dorisURLPolicy decides which Doris FE addresses a cluster may point at. It is
+// replaced once from main before the first request; the default keeps working
+// for the normal deployment (FE on a private network) while refusing the
+// addresses that reach the host itself or the cloud metadata service.
+var dorisURLPolicy = safeurl.Policy{AllowPrivate: true}
+
+var (
+	dorisClientOnce sync.Once
+	dorisClient     *http.Client
+)
+
+// guardedDorisClient is the shared HTTP client every Doris sink dials through.
+// Going through the policy's dialer is what makes the check hold at connection
+// time as well: a name that resolved to a public address when the cluster was
+// saved can resolve to 169.254.169.254 later.
+func guardedDorisClient() *http.Client {
+	dorisClientOnce.Do(func() {
+		dorisClient = dorisURLPolicy.Client(doris.DefaultRequestTimeout)
+	})
+	return dorisClient
+}
 
 type ClusterConfig struct {
 	ID                 string   `json:"id"`
@@ -131,6 +157,10 @@ type RuntimeSummary struct {
 	In        uint64 `json:"in"`
 	Out       uint64 `json:"out"`
 	Errors    uint64 `json:"errors"`
+	// Health is the connectivity of the cluster's Kafka and Doris. It is only
+	// present while the cluster is running; a stopped cluster has nothing to
+	// report and the console offers an explicit connection test instead.
+	Health *ClusterHealth `json:"health,omitempty"`
 }
 
 type RuntimeTotals struct {
@@ -169,6 +199,8 @@ type RuntimeDetail struct {
 	Error     string                    `json:"error,omitempty"`
 	JobName   string                    `json:"jobName,omitempty"`
 	Totals    RuntimeTotals             `json:"totals"`
+	Traffic   TrafficCounters           `json:"traffic"`
+	Health    *ClusterHealth            `json:"health,omitempty"`
 	Nodes     []RuntimeNodeDetail       `json:"nodes"`
 	Edges     []RuntimeEdgeDetail       `json:"edges"`
 	Snapshot  streamlet.RuntimeSnapshot `json:"snapshot"`
@@ -210,6 +242,9 @@ func (c *ClusterConfig) Normalize(now time.Time) {
 }
 
 func (c ClusterConfig) Validate() error {
+	if c.ID != "" && !idPattern.MatchString(c.ID) {
+		return invalidf("invalid cluster id %q: use 1-128 letters, digits, '-' or '_'", c.ID)
+	}
 	if strings.TrimSpace(c.Name) == "" {
 		return invalidf("cluster name is required")
 	}
@@ -224,6 +259,12 @@ func (c ClusterConfig) Validate() error {
 	}
 	if strings.TrimSpace(c.DorisFEURL) == "" || strings.TrimSpace(c.DorisDatabase) == "" || strings.TrimSpace(c.DorisTable) == "" {
 		return invalidf("doris fe url, database and table are required")
+	}
+	// The sink PUTs to this address with the configured credentials, so it is a
+	// server-side request the caller chooses: only http(s) targets the policy
+	// allows are accepted. See dorisURLPolicy.
+	if err := dorisURLPolicy.Check(c.DorisFEURL); err != nil {
+		return invalidf("invalid dorisFEURL: %v", err)
 	}
 	if c.DorisFlushInterval != "" {
 		interval, err := time.ParseDuration(c.DorisFlushInterval)
@@ -268,8 +309,14 @@ func (r *Rule) Normalize(now time.Time) {
 }
 
 func (r Rule) Validate() error {
+	if r.ID != "" && !idPattern.MatchString(r.ID) {
+		return invalidf("invalid rule id %q: use 1-128 letters, digits, '-' or '_'", r.ID)
+	}
 	if strings.TrimSpace(r.ClusterID) == "" {
 		return invalidf("rule clusterID is required")
+	}
+	if !idPattern.MatchString(r.ClusterID) {
+		return invalidf("invalid rule clusterID %q: use 1-128 letters, digits, '-' or '_'", r.ClusterID)
 	}
 	if strings.TrimSpace(r.Name) == "" {
 		return invalidf("rule name is required")
@@ -294,14 +341,24 @@ func (r Rule) Validate() error {
 	}
 	size, err := time.ParseDuration(r.WindowSize)
 	if err != nil || size <= 0 {
-		return invalidf("invalid windowSize %q", r.WindowSize)
+		// An omitted writeMode means aggregate, so a request that only wanted to
+		// write rows as they arrive used to be told `invalid windowSize ""` — a
+		// field it never meant to fill in. Say which field is missing and what the
+		// other option is.
+		if strings.TrimSpace(r.WindowSize) == "" {
+			return invalidf(`windowSize is required for aggregate rules: set writeMode to "direct" to write records without windowing`)
+		}
+		return invalidf("invalid windowSize %q: use a duration such as 30s or 1m", r.WindowSize)
 	}
 	switch strings.ToLower(r.WindowType) {
 	case "tumbling":
 	case "sliding":
 		slide, err := time.ParseDuration(r.WindowSlide)
 		if err != nil || slide <= 0 {
-			return invalidf("invalid windowSlide %q", r.WindowSlide)
+			if strings.TrimSpace(r.WindowSlide) == "" {
+				return invalidf(`windowSlide is required for sliding windows: set it to a duration such as 30s, or use windowType "tumbling"`)
+			}
+			return invalidf("invalid windowSlide %q: use a duration such as 30s", r.WindowSlide)
 		}
 	default:
 		return invalidf("unsupported windowType %q", r.WindowType)

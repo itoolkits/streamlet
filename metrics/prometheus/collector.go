@@ -41,37 +41,47 @@ func NewRegistry(snapshotter Snapshotter, opts ...Option) *prom.Registry {
 }
 
 func NewHandler(snapshotter Snapshotter, opts ...Option) http.Handler {
-	return promhttp.HandlerFor(NewRegistry(snapshotter, opts...), promhttp.HandlerOpts{})
+	return promhttp.HandlerFor(NewRegistry(snapshotter, opts...), promhttp.HandlerOpts{ErrorHandling: promhttp.ContinueOnError})
 }
 
 func NewCollector(snapshotter Snapshotter, opts ...Option) prom.Collector {
+	return newCollector(snapshotter, resolveOptions(opts))
+}
+
+func resolveOptions(opts []Option) options {
 	cfg := options{}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
-	return &collector{snapshotter: snapshotter, opts: cfg}
+	return cfg
+}
+
+func newCollector(snapshotter Snapshotter, cfg options) *collector {
+	// The descriptors depend only on the options, so they are built once here
+	// instead of on every Describe and Collect.
+	return &collector{snapshotter: snapshotter, opts: cfg, descs: newCollectorDescs(cfg)}
 }
 
 type collector struct {
 	snapshotter Snapshotter
 	opts        options
+	descs       collectorDescs
 }
 
 func (c *collector) Describe(ch chan<- *prom.Desc) {
-	descs := c.descs()
-	ch <- descs.runtimeRunning
-	ch <- descs.runtimeNodeCount
-	ch <- descs.runtimeEdgeCount
-	ch <- descs.nodeIn
-	ch <- descs.nodeOut
-	ch <- descs.nodeErrors
-	ch <- descs.nodeQueueDepth
-	ch <- descs.nodeQueueSize
-	ch <- descs.nodeParallelism
-	ch <- descs.nodeState
-	ch <- descs.distributed
+	ch <- c.descs.runtimeRunning
+	ch <- c.descs.runtimeNodeCount
+	ch <- c.descs.runtimeEdgeCount
+	ch <- c.descs.nodeIn
+	ch <- c.descs.nodeOut
+	ch <- c.descs.nodeErrors
+	ch <- c.descs.nodeQueueDepth
+	ch <- c.descs.nodeQueueSize
+	ch <- c.descs.nodeParallelism
+	ch <- c.descs.nodeState
+	ch <- c.descs.distributed
 }
 
 func (c *collector) Collect(ch chan<- prom.Metric) {
@@ -79,7 +89,7 @@ func (c *collector) Collect(ch chan<- prom.Metric) {
 		return
 	}
 	snapshot := c.snapshotter.Snapshot()
-	descs := c.descs()
+	descs := c.descs
 	job := snapshot.Job.Name
 	running := 0.0
 	if snapshot.Running {
@@ -89,27 +99,33 @@ func (c *collector) Collect(ch chan<- prom.Metric) {
 	ch <- prom.MustNewConstMetric(descs.runtimeNodeCount, prom.GaugeValue, float64(len(snapshot.Job.Nodes)), job)
 	ch <- prom.MustNewConstMetric(descs.runtimeEdgeCount, prom.GaugeValue, float64(len(snapshot.Job.Edges)), job)
 
+	// One label buffer for the whole scrape. MustNewConstMetric copies the values
+	// into label pairs, so nothing downstream keeps the slice.
+	labels := make([]string, 0, 4+len(c.opts.nodeLabelKeys))
 	for _, node := range snapshot.Job.Nodes {
-		labels := c.nodeLabelValues(snapshot, node)
+		labels = c.appendNodeLabels(labels[:0], snapshot, node)
 		ch <- prom.MustNewConstMetric(descs.nodeIn, prom.CounterValue, float64(node.In), labels...)
 		ch <- prom.MustNewConstMetric(descs.nodeOut, prom.CounterValue, float64(node.Out), labels...)
 		ch <- prom.MustNewConstMetric(descs.nodeErrors, prom.CounterValue, float64(node.Errors), labels...)
 		ch <- prom.MustNewConstMetric(descs.nodeQueueDepth, prom.GaugeValue, float64(node.QueueDepth), labels...)
 		ch <- prom.MustNewConstMetric(descs.nodeQueueSize, prom.GaugeValue, float64(node.QueueSize), labels...)
 		ch <- prom.MustNewConstMetric(descs.nodeParallelism, prom.GaugeValue, float64(node.Parallelism), labels...)
-		for _, state := range []string{streamlet.StatePending, streamlet.StateRunning, streamlet.StateStopped, streamlet.StateFailed} {
+		base := len(labels)
+		for _, state := range nodeStates {
 			value := 0.0
 			if node.State == state {
 				value = 1
 			}
-			stateLabels := append(append([]string(nil), labels...), state)
-			ch <- prom.MustNewConstMetric(descs.nodeState, prom.GaugeValue, value, stateLabels...)
+			labels = append(labels[:base], state)
+			ch <- prom.MustNewConstMetric(descs.nodeState, prom.GaugeValue, value, labels...)
 		}
 	}
 	for _, item := range snapshot.Distributed {
 		ch <- prom.MustNewConstMetric(descs.distributed, prom.CounterValue, float64(item.Count), item.Job, item.From, item.To, item.Service, item.Action, item.Result)
 	}
 }
+
+var nodeStates = []string{streamlet.StatePending, streamlet.StateRunning, streamlet.StateStopped, streamlet.StateFailed}
 
 type collectorDescs struct {
 	runtimeRunning   *prom.Desc
@@ -125,33 +141,33 @@ type collectorDescs struct {
 	distributed      *prom.Desc
 }
 
-func (c *collector) descs() collectorDescs {
-	nodeLabels := c.nodeVariableLabels()
+func newCollectorDescs(cfg options) collectorDescs {
+	nodeLabels := nodeVariableLabels(cfg)
 	return collectorDescs{
-		runtimeRunning:   prom.NewDesc("streamlet_runtime_running", "Whether the streamlet runtime is running.", []string{"job"}, c.opts.constLabels),
-		runtimeNodeCount: prom.NewDesc("streamlet_runtime_node_count", "Number of nodes in the streamlet job graph.", []string{"job"}, c.opts.constLabels),
-		runtimeEdgeCount: prom.NewDesc("streamlet_runtime_edge_count", "Number of edges in the streamlet job graph.", []string{"job"}, c.opts.constLabels),
-		nodeIn:           prom.NewDesc("streamlet_node_in_total", "Total records received by a node.", nodeLabels, c.opts.constLabels),
-		nodeOut:          prom.NewDesc("streamlet_node_out_total", "Total records emitted by a node.", nodeLabels, c.opts.constLabels),
-		nodeErrors:       prom.NewDesc("streamlet_node_errors_total", "Total processing errors observed by a node.", nodeLabels, c.opts.constLabels),
-		nodeQueueDepth:   prom.NewDesc("streamlet_node_queue_depth", "Current node queue depth.", nodeLabels, c.opts.constLabels),
-		nodeQueueSize:    prom.NewDesc("streamlet_node_queue_size", "Configured node queue size.", nodeLabels, c.opts.constLabels),
-		nodeParallelism:  prom.NewDesc("streamlet_node_parallelism", "Configured node parallelism.", nodeLabels, c.opts.constLabels),
-		nodeState:        prom.NewDesc("streamlet_node_state", "Node state as a one-hot gauge.", append(nodeLabels, "state"), c.opts.constLabels),
-		distributed:      prom.NewDesc("streamlet_distributed_records_total", "Distributed routing and remote accept outcomes.", []string{"job", "from", "to", "service", "action", "result"}, c.opts.constLabels),
+		runtimeRunning:   prom.NewDesc("streamlet_runtime_running", "Whether the streamlet runtime is running.", []string{"job"}, cfg.constLabels),
+		runtimeNodeCount: prom.NewDesc("streamlet_runtime_node_count", "Number of nodes in the streamlet job graph.", []string{"job"}, cfg.constLabels),
+		runtimeEdgeCount: prom.NewDesc("streamlet_runtime_edge_count", "Number of edges in the streamlet job graph.", []string{"job"}, cfg.constLabels),
+		nodeIn:           prom.NewDesc("streamlet_node_in_total", "Total records received by a node.", nodeLabels, cfg.constLabels),
+		nodeOut:          prom.NewDesc("streamlet_node_out_total", "Total records emitted by a node.", nodeLabels, cfg.constLabels),
+		nodeErrors:       prom.NewDesc("streamlet_node_errors_total", "Total processing errors observed by a node.", nodeLabels, cfg.constLabels),
+		nodeQueueDepth:   prom.NewDesc("streamlet_node_queue_depth", "Current node queue depth.", nodeLabels, cfg.constLabels),
+		nodeQueueSize:    prom.NewDesc("streamlet_node_queue_size", "Configured node queue size.", nodeLabels, cfg.constLabels),
+		nodeParallelism:  prom.NewDesc("streamlet_node_parallelism", "Configured node parallelism.", nodeLabels, cfg.constLabels),
+		nodeState:        prom.NewDesc("streamlet_node_state", "Node state as a one-hot gauge.", append(nodeLabels, "state"), cfg.constLabels),
+		distributed:      prom.NewDesc("streamlet_distributed_records_total", "Distributed routing and remote accept outcomes.", []string{"job", "from", "to", "service", "action", "result"}, cfg.constLabels),
 	}
 }
 
-func (c *collector) nodeVariableLabels() []string {
+func nodeVariableLabels(cfg options) []string {
 	labels := []string{"job", "node", "kind"}
-	for _, key := range c.opts.nodeLabelKeys {
+	for _, key := range cfg.nodeLabelKeys {
 		labels = append(labels, "label_"+sanitizeLabelName(key))
 	}
 	return labels
 }
 
-func (c *collector) nodeLabelValues(snapshot streamlet.RuntimeSnapshot, node streamlet.NodeSnapshot) []string {
-	values := []string{snapshot.Job.Name, node.Name, string(node.Kind)}
+func (c *collector) appendNodeLabels(values []string, snapshot streamlet.RuntimeSnapshot, node streamlet.NodeSnapshot) []string {
+	values = append(values, snapshot.Job.Name, node.Name, string(node.Kind))
 	for _, key := range c.opts.nodeLabelKeys {
 		values = append(values, node.Labels[key])
 	}

@@ -61,10 +61,74 @@ func TestCoordinatorRollsBackInstanceWhenServiceIndexFails(t *testing.T) {
 	}
 }
 
+// TestCoordinatorListsEveryServiceWhenTheServiceIsEmpty pins K-7: the empty
+// service means "no filter" in every other backend, so redis has to agree.
+func TestCoordinatorListsEveryServiceWhenTheServiceIsEmpty(t *testing.T) {
+	client := newFakeClient()
+	coordinator := NewCoordinator(client, "test", time.Minute)
+	for _, instance := range []cluster.ServiceInstance{
+		{ID: "a", Service: "agg"},
+		{ID: "b", Service: "agg"},
+		{ID: "c", Service: "sink"},
+	} {
+		if err := coordinator.Register(context.Background(), instance); err != nil {
+			t.Fatalf("register %s: %v", instance.ID, err)
+		}
+	}
+	instances, err := coordinator.Instances(context.Background(), "")
+	if err != nil {
+		t.Fatalf("instances: %v", err)
+	}
+	got := map[string]bool{}
+	for _, instance := range instances {
+		got[instance.ID] = true
+	}
+	if len(instances) != 3 || !got["a"] || !got["b"] || !got["c"] {
+		t.Fatalf("instances = %#v, want every service's instances", instances)
+	}
+	// A service with no instances yet must not break the fan-out either.
+	if _, err := coordinator.Instances(context.Background(), "unknown"); err != nil {
+		t.Fatalf("instances for an unknown service: %v", err)
+	}
+}
+
+// TestCoordinatorUnregisterInstanceSkipsTheRead pins the fast path: closing a
+// registration must not need to read and decode the instance back first.
+func TestCoordinatorUnregisterInstanceSkipsTheRead(t *testing.T) {
+	client := newFakeClient()
+	coordinator := NewCoordinator(client, "test", time.Minute)
+	instance := cluster.ServiceInstance{ID: "a", Service: "agg"}
+	if err := coordinator.Register(context.Background(), instance); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	client.gets = 0
+	if err := coordinator.UnregisterInstance(context.Background(), instance); err != nil {
+		t.Fatalf("unregister instance: %v", err)
+	}
+	if client.gets != 0 {
+		t.Fatalf("UnregisterInstance read the registry %d times, want 0", client.gets)
+	}
+	instances, err := coordinator.Instances(context.Background(), "agg")
+	if err != nil {
+		t.Fatalf("instances: %v", err)
+	}
+	if len(instances) != 0 {
+		t.Fatalf("instances = %#v, want none", instances)
+	}
+	members, err := client.SMembers(context.Background(), coordinator.serviceKey("agg"))
+	if err != nil {
+		t.Fatalf("members: %v", err)
+	}
+	if len(members) != 0 {
+		t.Fatalf("members = %v, want the service index cleaned too", members)
+	}
+}
+
 type fakeClient struct {
 	values  map[string][]byte
 	sets    map[string]map[string]struct{}
 	saddErr error
+	gets    int
 }
 
 func newFakeClient() *fakeClient {
@@ -83,6 +147,7 @@ func (f *fakeClient) Get(ctx context.Context, key string) ([]byte, bool, error) 
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
+	f.gets++
 	value, ok := f.values[key]
 	return append([]byte(nil), value...), ok, nil
 }

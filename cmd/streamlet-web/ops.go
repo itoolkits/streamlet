@@ -22,12 +22,16 @@ func WithMetricsHandler(handler http.Handler) AppOption {
 	}
 }
 
+// isPublicEndpoint lists the endpoints that answer without a bearer token: the
+// dashboard shell and the two probes. Everything else — including /metrics,
+// which carries cluster and rule labels and therefore the internal topology —
+// needs the token, so a Prometheus scrape has to be configured with it.
 func isPublicEndpoint(r *http.Request) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false
 	}
 	switch r.URL.Path {
-	case "/", "/healthz", "/readyz", "/metrics":
+	case "/", "/healthz", "/readyz":
 		return true
 	default:
 		return false
@@ -57,7 +61,12 @@ func (a *App) handleReady(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := check(r.Context()); err != nil {
-		writeError(w, http.StatusServiceUnavailable, err.Error())
+		// The probe is unauthenticated, so its answer must not carry the reason:
+		// a failed MySQL ping used to hand out the DSN host and port.
+		if a.security.Logger != nil {
+			a.security.Logger.Printf("readiness check failed: %v", err)
+		}
+		writeError(w, http.StatusServiceUnavailable, "not ready")
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")

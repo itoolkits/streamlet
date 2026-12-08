@@ -27,6 +27,10 @@ type SourceConfig[T any] struct {
 	WorkerBuilder func() []Worker[T]
 	Key           func(T) string
 	Record        func(T) (streamlet.Record, error)
+	// OnScheduled, when set, receives the entry ID the schedule was registered
+	// under. The source removes the entry itself when it stops; this is for a
+	// caller that shares Cron and wants to know which entry is the source's.
+	OnScheduled func(entryID robfig.EntryID)
 }
 
 func NewSource[T any](name string, cfg *SourceConfig[T]) streamlet.Source {
@@ -51,7 +55,7 @@ func NewSource[T any](name string, cfg *SourceConfig[T]) streamlet.Source {
 			c = robfig.New(robfig.WithSeconds(), robfig.WithChain(robfig.SkipIfStillRunning(robfig.DefaultLogger)))
 		}
 		errCh := make(chan error, 1)
-		_, err = c.AddFunc(spec, func() {
+		job := robfig.FuncJob(func() {
 			for _, worker := range workers {
 				value := worker.Job()
 				record, err := toRecord(value, cfg.Key, cfg.Record)
@@ -65,14 +69,25 @@ func NewSource[T any](name string, cfg *SourceConfig[T]) streamlet.Source {
 				}
 			}
 		})
+		// A worker that panics runs on a cron goroutine, where an unrecovered
+		// panic takes the whole process down. Recover is applied here rather than
+		// in the Cron's chain so it also covers a caller-supplied Cron.
+		entryID, err := c.AddJob(spec, robfig.NewChain(robfig.Recover(robfig.DefaultLogger)).Then(job))
 		if err != nil {
 			return err
+		}
+		if cfg.OnScheduled != nil {
+			cfg.OnScheduled(entryID)
 		}
 
 		c.Start()
 		defer func() {
 			stopCtx := c.Stop()
 			<-stopCtx.Done()
+			// The entry has to go: a caller-supplied Cron outlives this source, and
+			// an entry left behind would keep calling emit on a pipeline that is
+			// already gone.
+			c.Remove(entryID)
 		}()
 
 		select {

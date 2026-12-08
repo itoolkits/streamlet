@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -42,23 +43,55 @@ func (c *Coordinator) Register(ctx context.Context, instance cluster.ServiceInst
 	return err
 }
 
+// Heartbeat renews a row that is still online. A row Unregister took offline is
+// reported as gone rather than renewed, so a beat that lands after Close cannot
+// resurrect the instance.
 func (c *Coordinator) Heartbeat(ctx context.Context, id string) error {
 	if c.DB == nil {
 		return sql.ErrConnDone
 	}
-	query := fmt.Sprintf(`UPDATE %s SET updated_at = ?, status = 'online' WHERE id = ?`, c.table())
+	// status = 'online' keeps a heartbeat from resurrecting a row Unregister took
+	// offline: a beat that lands after Close must report the entry is gone so the
+	// caller re-registers instead of quietly flipping the row back.
+	query := fmt.Sprintf(`UPDATE %s SET updated_at = ?, status = 'online' WHERE id = ? AND status = 'online'`, c.table())
 	res, err := c.DB.ExecContext(ctx, query, time.Now().Unix(), id)
 	if err != nil {
 		return err
 	}
-	// An UPDATE that matched nothing is not a success: the row was deleted, so
-	// the caller has to re-register rather than assume it is still visible. Not
-	// every driver reports RowsAffected, and a silent nil there is better than
-	// failing a heartbeat that probably worked.
-	if affected, err := res.RowsAffected(); err == nil && affected == 0 {
-		return cluster.ErrNotRegistered
+	affected, err := res.RowsAffected()
+	if err != nil || affected > 0 {
+		// Not every driver reports RowsAffected, and a silent nil there is better
+		// than failing a heartbeat that probably worked.
+		return nil
 	}
-	return nil
+	// Zero rows affected has two causes that must not be conflated: the row is
+	// gone, or the row is there and this driver reports "matched but unchanged"
+	// for an UPDATE (MySQL without clientFoundRows). Only the first one means the
+	// caller has to re-register, so ask before saying so.
+	present, err := c.exists(ctx, id)
+	if err != nil {
+		// The UPDATE itself succeeded, so a failed existence check must not turn a
+		// heartbeat that probably worked into ErrNotRegistered and a re-register.
+		return nil
+	}
+	if present {
+		return nil
+	}
+	return cluster.ErrNotRegistered
+}
+
+// exists reports whether a row for id is still online, which is the only state a
+// heartbeat may renew.
+func (c *Coordinator) exists(ctx context.Context, id string) (bool, error) {
+	query := fmt.Sprintf(`SELECT 1 FROM %s WHERE id = ? AND status = 'online'`, c.table())
+	var one int
+	switch err := c.DB.QueryRowContext(ctx, query, id).Scan(&one); {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return true, nil
 }
 
 // RegistrationTTL reports the window Instances treats a row as online for.
@@ -68,6 +101,11 @@ func (c *Coordinator) Unregister(ctx context.Context, id string) error {
 	if c.DB == nil {
 		return sql.ErrConnDone
 	}
+	// Offline rather than DELETE: the row is the record that this instance was
+	// here, and keeping it costs nothing while Instances already filters on
+	// status. A later Heartbeat cannot bring it back, because Heartbeat only
+	// touches rows that are still online. Deleting nothing is not an error, so
+	// Unregister stays idempotent.
 	query := fmt.Sprintf(`UPDATE %s SET status = 'offline', updated_at = ? WHERE id = ?`, c.table())
 	_, err := c.DB.ExecContext(ctx, query, time.Now().Unix(), id)
 	return err

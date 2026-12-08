@@ -3,10 +3,17 @@ package cluster
 import (
 	"fmt"
 	"hash/fnv"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 )
+
+// currentRing returns the ring the partitioner served last, or nil when it has
+// not built one yet.
+func currentRing(p *ConsistentHashPartitioner) *hashRing {
+	return p.last.Load()
+}
 
 func TestConsistentHashPartitionerReusesTheRing(t *testing.T) {
 	partitioner := NewConsistentHashPartitioner(8)
@@ -14,7 +21,7 @@ func TestConsistentHashPartitionerReusesTheRing(t *testing.T) {
 	if _, ok := partitioner.Pick("user-1", instances); !ok {
 		t.Fatal("first pick failed")
 	}
-	first := partitioner.ring.Load()
+	first := currentRing(partitioner)
 	if first == nil {
 		t.Fatal("the first pick did not cache a ring")
 	}
@@ -23,9 +30,61 @@ func TestConsistentHashPartitionerReusesTheRing(t *testing.T) {
 			t.Fatal("pick failed")
 		}
 	}
-	if partitioner.ring.Load() != first {
+	if currentRing(partitioner) != first {
 		t.Fatal("an unchanged instance set rebuilt the ring")
 	}
+}
+
+// TestConsistentHashPartitionerKeepsOneRingPerService pins the fix for the single
+// cached ring: a router that picks alternately for two services used to rebuild
+// a ring on every record, because each service evicted the other's.
+func TestConsistentHashPartitionerKeepsOneRingPerService(t *testing.T) {
+	partitioner := NewConsistentHashPartitioner(8)
+	agg := []ServiceInstance{{ID: "a"}, {ID: "b"}}
+	sink := []ServiceInstance{{ID: "c"}, {ID: "d"}}
+	if _, ok := partitioner.Pick("user-1", agg); !ok {
+		t.Fatal("first pick failed")
+	}
+	if _, ok := partitioner.Pick("user-1", sink); !ok {
+		t.Fatal("first pick on the second service failed")
+	}
+	aggRing := ringForPrint(t, partitioner, agg)
+	sinkRing := ringForPrint(t, partitioner, sink)
+	if aggRing == sinkRing {
+		t.Fatal("two different instance sets share one ring")
+	}
+
+	for range 50 {
+		if got := ringForPrint(t, partitioner, agg); got != aggRing {
+			t.Fatal("alternating services rebuilt the first ring")
+		}
+		if got := ringForPrint(t, partitioner, sink); got != sinkRing {
+			t.Fatal("alternating services rebuilt the second ring")
+		}
+	}
+}
+
+// TestConsistentHashPartitionerBoundsTheRingCache keeps a process that sees many
+// distinct instance sets over its lifetime from pinning every one of them.
+func TestConsistentHashPartitionerBoundsTheRingCache(t *testing.T) {
+	partitioner := NewConsistentHashPartitioner(4)
+	for i := range 40 {
+		instances := []ServiceInstance{{ID: "worker-" + strconv.Itoa(i)}}
+		if _, ok := partitioner.Pick("user-1", instances); !ok {
+			t.Fatal("pick failed")
+		}
+	}
+	if got := partitioner.cachedRings(); got > maxCachedRings {
+		t.Fatalf("cached rings = %d, want at most %d", got, maxCachedRings)
+	}
+}
+
+func ringForPrint(t *testing.T, p *ConsistentHashPartitioner, instances []ServiceInstance) *hashRing {
+	t.Helper()
+	if _, ok := p.Pick("user-1", instances); !ok {
+		t.Fatal("pick failed")
+	}
+	return currentRing(p)
 }
 
 func TestConsistentHashPartitionerIgnoresOrderAndHeartbeats(t *testing.T) {
@@ -34,7 +93,7 @@ func TestConsistentHashPartitionerIgnoresOrderAndHeartbeats(t *testing.T) {
 	if _, ok := partitioner.Pick("user-1", instances); !ok {
 		t.Fatal("first pick failed")
 	}
-	ring := partitioner.ring.Load()
+	ring := currentRing(partitioner)
 
 	// The registry is free to return the same set in a different order, and a
 	// heartbeat only bumps UpdatedAt. Neither is a membership change.
@@ -42,7 +101,7 @@ func TestConsistentHashPartitionerIgnoresOrderAndHeartbeats(t *testing.T) {
 	if _, ok := partitioner.Pick("user-1", shuffled); !ok {
 		t.Fatal("pick on the reordered set failed")
 	}
-	if partitioner.ring.Load() != ring {
+	if currentRing(partitioner) != ring {
 		t.Fatal("reordering the same instances rebuilt the ring")
 	}
 }
@@ -53,7 +112,6 @@ func TestConsistentHashPartitionerRebuildsOnMembershipChange(t *testing.T) {
 	if _, ok := partitioner.Pick("user-1", before); !ok {
 		t.Fatal("first pick failed")
 	}
-	ring := partitioner.ring.Load()
 
 	for _, tc := range []struct {
 		name      string
@@ -65,12 +123,19 @@ func TestConsistentHashPartitionerRebuildsOnMembershipChange(t *testing.T) {
 		{"moved", []ServiceInstance{{ID: "a"}, {ID: "b", RPCAddr: "127.0.0.1:9002"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			partitioner.ring.Store(ring)
+			// Each case starts from an empty cache so the ring under test is the
+			// one this pick builds.
+			partitioner.rings.Store(nil)
+			partitioner.last.Store(nil)
 			if _, ok := partitioner.Pick("user-1", tc.instances); !ok {
 				t.Fatal("pick failed")
 			}
-			if partitioner.ring.Load() == ring {
-				t.Fatal("a changed instance set kept the old ring")
+			ring := currentRing(partitioner)
+			if ring == nil {
+				t.Fatal("the pick did not build a ring")
+			}
+			if ring.fingerprint != fingerprint(tc.instances, partitioner.replicas()) {
+				t.Fatalf("ring fingerprint = %v, want the changed instance set", ring.fingerprint)
 			}
 		})
 	}

@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<link rel="icon" href="data:,">
+<title>Streamlet Web</title>
+<style>/*__APP_CSS__*/</style>
+</head>
+<body>
+<a class="skip-link" href="#main">跳到主要内容</a>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <span class="brand-name">Streamlet</span>
+    <span class="brand-tag">指标处理控制台</span>
+  </div>
+  <nav class="views" aria-label="视图">
+    <button type="button" class="view-tab" data-action="view" data-view="clusters" data-focus-key="view:clusters">集群 <span class="count" id="count-clusters">0</span></button>
+    <button type="button" class="view-tab" data-action="view" data-view="rules" data-focus-key="view:rules">规则 <span class="count" id="count-rules">0</span></button>
+  </nav>
+  <div class="topbar-tools">
+    <span class="conn" id="conn" role="status" hidden></span>
+    <button type="button" class="btn quiet" data-action="refresh">刷新</button>
+    <label class="check" title="每 5 秒自动刷新">
+      <input type="checkbox" id="auto-refresh" checked>
+      <span>自动刷新</span>
+    </label>
+    <span class="updated" id="updated">尚未加载</span>
+    <button type="button" class="btn quiet" data-action="open-log">操作记录</button>
+    <button type="button" class="btn quiet" data-action="open-token" id="btn-token">令牌</button>
+  </div>
+</header>
+
+<main id="main" tabindex="-1">
+  <div class="alerts" id="alerts"></div>
+  <div class="clusters-view" id="clusters-view">
+    <aside class="rail" aria-label="集群列表">
+      <div class="rail-head">
+        <h2 class="rail-title">集群</h2>
+        <button type="button" class="btn primary compact" data-action="new-cluster">新建集群</button>
+      </div>
+      <div class="rail-filters">
+        <label class="search">
+          <span class="visually-hidden">搜索集群</span>
+          <input type="search" id="cluster-search" placeholder="搜索名称、topic、库表" autocomplete="off">
+          <kbd aria-hidden="true">/</kbd>
+        </label>
+        <div class="chips" id="cluster-chips" role="group" aria-label="按状态筛选"></div>
+      </div>
+      <div class="rail-bulk" id="cluster-bulk"></div>
+      <ul class="cluster-list" id="cluster-list"></ul>
+    </aside>
+
+    <section class="detail" id="detail" aria-label="集群详情">
+      <div id="detail-head"></div>
+      <div id="detail-empty" hidden></div>
+      <div id="detail-body" hidden>
+        <section class="flow" aria-label="数据流向">
+          <div class="stations" id="stations"></div>
+          <div class="spark-wrap">
+            <div class="spark-head">
+              <h3 class="spark-title">流量 <span class="spark-unit">每秒，最近 10 分钟</span></h3>
+              <div class="legend" id="spark-legend"></div>
+            </div>
+            <div class="spark" id="spark"></div>
+            <details class="viz-table" id="spark-table">
+              <summary>查看数据表</summary>
+              <div id="spark-table-body"></div>
+            </details>
+          </div>
+          <dl class="figures" id="figures"></dl>
+        </section>
+        <nav class="tabs" id="tabs" aria-label="集群详情分区"></nav>
+        <div class="tab-panel" id="tab-panel"></div>
+      </div>
+    </section>
+  </div>
+
+  <section class="rules-view" id="rules-view" aria-label="全部规则" hidden>
+    <header class="page-head">
+      <div>
+        <h1>规则</h1>
+        <p class="page-lead">按集群查看全部规则。规则只能挂在已有集群上。</p>
+      </div>
+      <button type="button" class="btn primary" data-action="new-rule" id="btn-new-rule">新建规则</button>
+    </header>
+    <div class="filters">
+      <label class="search">
+        <span class="visually-hidden">搜索规则</span>
+        <input type="search" id="rule-search" placeholder="搜索名称、指标、service、topic" autocomplete="off">
+      </label>
+      <label class="field inline">
+        <span>集群</span>
+        <select id="rule-cluster"></select>
+      </label>
+      <label class="field inline">
+        <span>写入方式</span>
+        <select id="rule-mode">
+          <option value="all">全部</option>
+          <option value="aggregate">聚合</option>
+          <option value="direct">直写</option>
+        </select>
+      </label>
+      <label class="field inline">
+        <span>状态</span>
+        <select id="rule-status">
+          <option value="all">全部</option>
+          <option value="enabled">已启用</option>
+          <option value="disabled">已停用</option>
+        </select>
+      </label>
+    </div>
+    <div id="rules-bulk"></div>
+    <div id="rules-groups"></div>
+  </section>
+</main>
+
+<dialog class="dialog dialog-wide" id="dlg-form" aria-labelledby="dlg-form-title"></dialog>
+
+<dialog class="dialog" id="dlg-confirm" aria-labelledby="dlg-confirm-title">
+  <form method="dialog" class="confirm">
+    <h2 id="dlg-confirm-title"></h2>
+    <p id="dlg-confirm-body"></p>
+    <label class="field" id="dlg-confirm-field" hidden>
+      <span id="dlg-confirm-label"></span>
+      <input type="text" id="dlg-confirm-input" autocomplete="off" spellcheck="false">
+    </label>
+    <div class="dialog-foot">
+      <button type="submit" class="btn" value="cancel" data-focus-key="confirm:cancel">取消</button>
+      <button type="submit" class="btn primary" value="ok" id="dlg-confirm-ok" data-focus-key="confirm:ok">确定</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="dialog" id="dlg-token" aria-labelledby="dlg-token-title">
+  <form method="dialog" class="confirm">
+    <h2 id="dlg-token-title">访问令牌</h2>
+    <p>服务开启了访问控制。令牌只保存在当前标签页，关闭后失效。</p>
+    <label class="field">
+      <span>Bearer token</span>
+      <input type="password" name="token" id="token-input" autocomplete="off" spellcheck="false">
+    </label>
+    <div class="dialog-foot">
+      <button type="submit" class="btn quiet danger" value="clear">清除令牌</button>
+      <span class="spacer"></span>
+      <button type="submit" class="btn" value="cancel">取消</button>
+      <button type="submit" class="btn primary" value="ok">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="dialog dialog-wide" id="dlg-log" aria-labelledby="dlg-log-title">
+  <div class="confirm">
+    <h2 id="dlg-log-title">操作记录</h2>
+    <p class="dialog-lead">服务端记录保存最近 500 次变更请求，刷新页面后仍然在；页面记录只保留这次打开页面后的操作结果。</p>
+    <h3 class="log-section">服务端记录</h3>
+    <div id="audit-body" class="log-body"></div>
+    <h3 class="log-section">本次页面操作</h3>
+    <div id="log-body" class="log-body"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-action="refresh-audit">刷新记录</button>
+      <span class="spacer"></span>
+      <button type="button" class="btn" data-action="close-log">关闭</button>
+    </div>
+  </div>
+</dialog>
+
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<div class="tip" id="tip" role="tooltip" hidden></div>
+
+<script>/*__APP_JS__*/</script>
+</body>
+</html>

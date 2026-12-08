@@ -3,6 +3,7 @@ package doris
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -408,5 +409,233 @@ func TestSinkRequiresTarget(t *testing.T) {
 	sink := NewSink("doris", &SinkConfig{Database: "demo", Table: "events"})
 	if err := sink.Consume(context.Background(), streamlet.Data("k", "v")); err == nil {
 		t.Fatal("expected a configuration error")
+	}
+}
+
+// TestSinkReportsFilteredRows pins C-1: Doris answers Success even when it dropped
+// rows for data quality (that is what max_filter_ratio buys), so the counters have
+// to be read before the status. The batch is committed minus those rows and
+// ErrorURL is the only handle on them, so this must be an error the caller sees.
+func TestSinkReportsFilteredRows(t *testing.T) {
+	rec := &loadRecorder{}
+	rec.respond = func(w http.ResponseWriter, _ *http.Request, _ int32) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"Status":"Success","Message":"OK","NumberTotalRows":10,` +
+			`"NumberLoadedRows":9,"NumberFilteredRows":1,"ErrorURL":"http://fe/api/_load_error_log?file=x"}`))
+	}
+	server := newRecorderServer(t, rec)
+	sink := NewSink("doris", &SinkConfig{
+		FEURL:      server.URL,
+		Database:   "demo",
+		Table:      "events",
+		BatchSize:  1,
+		MaxRetries: 3,
+		Encode:     rowEncoder(),
+	})
+	err := sink.Consume(context.Background(), streamlet.Data("k", "v"))
+	if err == nil {
+		t.Fatal("a filtered batch was reported as a clean success")
+	}
+	if !errors.Is(err, ErrRowsFiltered) {
+		t.Fatalf("error = %v, want ErrRowsFiltered", err)
+	}
+	for _, want := range []string{"filtered=1", "loaded=9", "total=10", "http://fe/api/_load_error_log?file=x"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %v does not mention %q", err, want)
+		}
+	}
+	// Retrying a filtered batch under the same label would only earn "label already
+	// exists", so one attempt is all it gets.
+	if got := rec.requests.Load(); got != 1 {
+		t.Fatalf("requests = %d, want 1 (no retry for a filtered batch)", got)
+	}
+}
+
+// TestSinkAcceptsSuccessWithoutFilteredRows is the other half of C-1: the Doris
+// field names carry a "Rows" suffix, and a plain success must still be a success.
+func TestSinkAcceptsSuccessWithoutFilteredRows(t *testing.T) {
+	rec := &loadRecorder{}
+	rec.respond = func(w http.ResponseWriter, _ *http.Request, _ int32) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"Status":"Success","Message":"OK","NumberTotalRows":2,"NumberLoadedRows":2,"NumberFilteredRows":0}`))
+	}
+	server := newRecorderServer(t, rec)
+	sink := NewSink("doris", &SinkConfig{FEURL: server.URL, Database: "demo", Table: "events", BatchSize: 1, Encode: rowEncoder()})
+	if err := sink.Consume(context.Background(), streamlet.Data("k", "v")); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+}
+
+// TestSinkAcceptsPublishTimeout covers the other non-failure status Doris
+// documents: the rows are committed, only visibility may lag, and Doris says no
+// retry is needed.
+func TestSinkAcceptsPublishTimeout(t *testing.T) {
+	rec := &loadRecorder{}
+	rec.respond = func(w http.ResponseWriter, _ *http.Request, _ int32) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"Status":"Publish Timeout","Message":"visible with delay","NumberTotalRows":1,"NumberLoadedRows":1}`))
+	}
+	server := newRecorderServer(t, rec)
+	sink := NewSink("doris", &SinkConfig{FEURL: server.URL, Database: "demo", Table: "events", BatchSize: 1, Encode: rowEncoder()})
+	if err := sink.Consume(context.Background(), streamlet.Data("k", "v")); err != nil {
+		t.Fatalf("publish timeout was escalated to an error: %v", err)
+	}
+}
+
+// TestSinkRejectsUnusableSuccessBody pins the second half of C-1: a 2xx is not
+// proof the rows landed when the body says nothing useful.
+func TestSinkRejectsUnusableSuccessBody(t *testing.T) {
+	cases := map[string]string{
+		"empty":    "",
+		"html":     "<html>302 Found</html>",
+		"not-json": `{"Status":`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			rec := &loadRecorder{}
+			rec.respond = func(w http.ResponseWriter, _ *http.Request, _ int32) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(body))
+			}
+			server := newRecorderServer(t, rec)
+			sink := NewSink("doris", &SinkConfig{FEURL: server.URL, Database: "demo", Table: "events", BatchSize: 1, Encode: rowEncoder()})
+			if err := sink.Consume(context.Background(), streamlet.Data("k", "v")); err == nil {
+				t.Fatalf("a 2xx with a %s body was accepted", name)
+			}
+		})
+	}
+}
+
+// TestSinkCloseWaitsForIdleSend pins C-2: Close must not return while the idle
+// timer's send is still in flight, and it has to report that send's error.
+func TestSinkCloseWaitsForIdleSend(t *testing.T) {
+	rec := &loadRecorder{}
+	release := make(chan struct{})
+	started := make(chan struct{})
+	var once sync.Once
+	rec.respond = func(w http.ResponseWriter, _ *http.Request, _ int32) {
+		once.Do(func() { close(started) })
+		<-release
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"Status":"Fail","Message":"idle batch rejected"}`))
+	}
+	server := newRecorderServer(t, rec)
+	sink := NewSink("doris", &SinkConfig{
+		FEURL:         server.URL,
+		Database:      "demo",
+		Table:         "events",
+		BatchSize:     1000,
+		FlushInterval: 10 * time.Millisecond,
+		MaxRetries:    0,
+		Encode:        rowEncoder(),
+	})
+	if err := sink.Consume(context.Background(), streamlet.Data("a", "a")); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle flush never reached the server")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- sink.Close(context.Background()) }()
+	// Close has to be parked on the in-flight send, not returning early.
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned %v while an idle send was still in flight", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+
+	select {
+	case err := <-closed:
+		if err == nil || !strings.Contains(err.Error(), "idle batch rejected") {
+			t.Fatalf("Close = %v, want the idle send's error", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return after the idle send finished")
+	}
+}
+
+// TestSinkConsumeAfterClose pins C-3: a late record must be reported, not parked
+// in a buffer whose timer no longer exists.
+func TestSinkConsumeAfterClose(t *testing.T) {
+	rec := &loadRecorder{}
+	server := newRecorderServer(t, rec)
+	sink := NewSink("doris", &SinkConfig{
+		FEURL:         server.URL,
+		Database:      "demo",
+		Table:         "events",
+		BatchSize:     1000,
+		FlushInterval: time.Hour,
+		MaxBatchDelay: time.Hour,
+		Encode:        rowEncoder(),
+	})
+	if err := sink.Consume(context.Background(), streamlet.Data("a", "a")); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	if err := sink.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := sink.Consume(context.Background(), streamlet.Data("b", "b")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("consume after close = %v, want %v", err, ErrClosed)
+	}
+	bodies, _ := rec.snapshot()
+	if len(bodies) != 1 {
+		t.Fatalf("requests = %d, want only the Close flush: %v", len(bodies), bodies)
+	}
+}
+
+// TestSinkIdleFlushUsesBoundedContext pins C-4: the detached idle send must carry
+// a deadline of its own instead of running on context.Background().
+func TestSinkIdleFlushUsesBoundedContext(t *testing.T) {
+	rec := &loadRecorder{}
+	release := make(chan struct{})
+	started := make(chan struct{})
+	var once sync.Once
+	rec.respond = func(w http.ResponseWriter, r *http.Request, _ int32) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"Status":"Success"}`))
+	}
+	server := newRecorderServer(t, rec)
+	sink := NewSink("doris", &SinkConfig{
+		FEURL:          server.URL,
+		Database:       "demo",
+		Table:          "events",
+		BatchSize:      1000,
+		FlushInterval:  10 * time.Millisecond,
+		RequestTimeout: 100 * time.Millisecond,
+		MaxRetries:     5,
+		RetryBackoff:   time.Millisecond,
+		Encode:         rowEncoder(),
+	})
+	if err := sink.Consume(context.Background(), streamlet.Data("a", "a")); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle flush never reached the server")
+	}
+	t.Cleanup(func() { close(release) })
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if err := sink.Consume(context.Background(), streamlet.Data("b", "b")); err != nil {
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("idle flush error = %v, want a deadline", err)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the idle flush never gave up; its context has no bound")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

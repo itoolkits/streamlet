@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -284,5 +285,57 @@ func TestSlidingWindowProducesOverlappingBuckets(t *testing.T) {
 	}
 	if out[2].Kind != KindWatermark {
 		t.Fatalf("last output kind = %v, want watermark", out[2].Kind)
+	}
+}
+
+// TestTypedOperatorsRejectMismatchedValues: a record whose value is not the type
+// the operator was built for used to be dropped without a trace, so a schema
+// change upstream made records vanish while the job kept reporting healthy.
+func TestTypedOperatorsRejectMismatchedValues(t *testing.T) {
+	cases := []struct {
+		name      string
+		processor Processor
+	}{
+		{"keyby", KeyBy("keyby", func(value int) string { return "" })},
+		{"reduce", ReduceValues("reduce", 0, func(current, next int) int { return current + next })},
+		{"map", MapValues("map", func(ctx context.Context, value int) (int, error) { return value, nil })},
+		{"filter", FilterValues("filter", func(ctx context.Context, value int) (bool, error) { return true, nil })},
+		{"flatmap", FlatMapValues("flatmap", func(ctx context.Context, value int) ([]int, error) { return []int{value}, nil })},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.processor.Process(context.Background(), Data("k", "text"), func(Record) error {
+				t.Error("a mismatched record was emitted")
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.name) || !strings.Contains(err.Error(), "want int") {
+				t.Fatalf("Process(string) = %v, want a type mismatch error naming the operator", err)
+			}
+			// Control records still pass through untouched.
+			var out []Record
+			if err := tc.processor.Process(context.Background(), Watermark(time.Unix(1, 0)), collectRecords(&out)); err != nil {
+				t.Fatalf("Process(watermark): %v", err)
+			}
+			if len(out) != 1 || out[0].Kind != KindWatermark {
+				t.Fatalf("control output = %#v, want the watermark", out)
+			}
+		})
+	}
+}
+
+func TestJoinLatestRejectsMismatchedValues(t *testing.T) {
+	join := JoinLatest("join", func(ctx context.Context, key string, left int, right int) (int, error) {
+		return left + right, nil
+	})
+	collector := func(Record) error {
+		t.Error("a mismatched record was emitted")
+		return nil
+	}
+	if err := join.Process(context.Background(), WithJoinSide(Data("a", 10), JoinLeftSide), collector); err != nil {
+		t.Fatalf("process left: %v", err)
+	}
+	err := join.Process(context.Background(), WithJoinSide(Data("a", "text"), JoinRightSide), collector)
+	if err == nil || !strings.Contains(err.Error(), "want int") {
+		t.Fatalf("process mismatched right = %v, want a type mismatch error", err)
 	}
 }

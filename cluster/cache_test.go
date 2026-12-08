@@ -17,6 +17,9 @@ type countingCoordinator struct {
 	instances []ServiceInstance
 	err       error
 	block     chan struct{}
+	// observe, when set, receives the context of each lookup as it starts, so a
+	// test can act inside the refresh window without sleeping on a guess.
+	observe chan context.Context
 }
 
 func (c *countingCoordinator) Register(_ context.Context, instance ServiceInstance) error {
@@ -30,15 +33,31 @@ func (c *countingCoordinator) Heartbeat(context.Context, string) error { return 
 
 func (c *countingCoordinator) Unregister(context.Context, string) error { return nil }
 
-func (c *countingCoordinator) Instances(context.Context, string) ([]ServiceInstance, error) {
+func (c *countingCoordinator) Instances(ctx context.Context, _ string) ([]ServiceInstance, error) {
 	c.mu.Lock()
 	c.calls++
 	block := c.block
+	observe := c.observe
 	instances := append([]ServiceInstance(nil), c.instances...)
 	err := c.err
 	c.mu.Unlock()
+	if observe != nil {
+		select {
+		case observe <- ctx:
+		default:
+		}
+	}
 	if block != nil {
-		<-block
+		// A backend that is mid-round-trip still notices the caller giving up, so
+		// the fake does too.
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
 	}
 	return instances, err
 }
@@ -221,6 +240,186 @@ func TestCachingCoordinatorRespectsContextWhileWaiting(t *testing.T) {
 		t.Fatalf("Instances() = %v, want context.Canceled while waiting on another fetch", err)
 	}
 	close(inner.block)
+}
+
+// TestCachingCoordinatorDoesNotCacheTheCallersCancellation pins K-2: one caller
+// giving up must not turn into a cluster-wide failure for a whole TTL.
+func TestCachingCoordinatorDoesNotCacheTheCallersCancellation(t *testing.T) {
+	inner := &countingCoordinator{instances: []ServiceInstance{{ID: "a", Service: "agg"}}}
+	cache := NewCachingCoordinator(inner, time.Minute)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := cache.Instances(ctx, "agg"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Instances() = %v, want the caller's context.Canceled", err)
+	}
+
+	// Nobody else may inherit that cancellation: the next caller gets a real lookup.
+	instances, err := cache.Instances(context.Background(), "agg")
+	if err != nil {
+		t.Fatalf("instances: %v", err)
+	}
+	if len(instances) != 1 || instances[0].ID != "a" {
+		t.Fatalf("instances = %#v, want the registered instance", instances)
+	}
+	if got := inner.count(); got != 2 {
+		t.Fatalf("backend lookups = %d, want the cancelled call not to have cached anything", got)
+	}
+}
+
+// TestCachingCoordinatorWaitersRetryAfterAnOwnersCancellation pins the second half
+// of K-2: a caller that was queued behind a refresh whose owner gave up must
+// retry rather than read the owner's cancellation out of the entry.
+func TestCachingCoordinatorWaitersRetryAfterAnOwnersCancellation(t *testing.T) {
+	inner := &countingCoordinator{
+		instances: []ServiceInstance{{ID: "a", Service: "agg"}},
+		block:     make(chan struct{}),
+		observe:   make(chan context.Context, 8),
+	}
+	cache := NewCachingCoordinator(inner, time.Minute)
+
+	ownerCtx, cancelOwner := context.WithCancel(context.Background())
+	ownerDone := make(chan error, 1)
+	go func() {
+		_, err := cache.Instances(ownerCtx, "agg")
+		ownerDone <- err
+	}()
+	<-inner.observe // the owner's lookup is in flight
+
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, err := cache.Instances(context.Background(), "agg")
+		waiterDone <- err
+	}()
+	// Let the waiter queue behind the owner's refresh before the owner gives up.
+	time.Sleep(20 * time.Millisecond)
+	cancelOwner()
+	if err := <-ownerDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("owner Instances() = %v, want context.Canceled", err)
+	}
+	close(inner.block)
+
+	select {
+	case err := <-waiterDone:
+		if err != nil {
+			t.Fatalf("waiter Instances() = %v, want it to retry instead of inheriting the cancellation", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter never returned")
+	}
+	if got := inner.count(); got != 2 {
+		t.Fatalf("backend lookups = %d, want the waiter to issue its own lookup", got)
+	}
+}
+
+// TestCachingCoordinatorReturnsCopies pins K-1: a caller that rewrites what it got
+// back must not poison the cache for the next one.
+func TestCachingCoordinatorReturnsCopies(t *testing.T) {
+	inner := &countingCoordinator{instances: []ServiceInstance{{
+		ID: "a", Service: "agg",
+		Labels: map[string]string{"zone": "a"},
+		Meta:   map[string]string{"metrics_url": "http://a"},
+	}}}
+	cache := NewCachingCoordinator(inner, time.Minute)
+
+	first, err := cache.Instances(context.Background(), "agg")
+	if err != nil {
+		t.Fatalf("instances: %v", err)
+	}
+	first[0].ID = "hijacked"
+	first[0].Labels["zone"] = "hijacked"
+	first[0].Meta["metrics_url"] = "http://hijacked"
+	first = append(first, ServiceInstance{ID: "injected"})
+
+	second, err := cache.Instances(context.Background(), "agg")
+	if err != nil {
+		t.Fatalf("instances: %v", err)
+	}
+	if len(second) != 1 {
+		t.Fatalf("instances = %#v, want the cached list unchanged", second)
+	}
+	if second[0].ID != "a" {
+		t.Fatalf("instance id = %q, want the cached a", second[0].ID)
+	}
+	if second[0].Labels["zone"] != "a" || second[0].Meta["metrics_url"] != "http://a" {
+		t.Fatalf("labels/meta = %v/%v, want the cached values", second[0].Labels, second[0].Meta)
+	}
+}
+
+// TestCachingCoordinatorServesTheCacheHitWithoutTheMutex pins K-3: Route calls
+// Instances once per record, so a hit that takes the process-wide lock is a
+// process-wide lock on the data path.
+func TestCachingCoordinatorServesTheCacheHitWithoutTheMutex(t *testing.T) {
+	inner := &countingCoordinator{instances: []ServiceInstance{{ID: "a", Service: "agg"}}}
+	cache := NewCachingCoordinator(inner, time.Minute)
+	if _, err := cache.Instances(context.Background(), "agg"); err != nil {
+		t.Fatalf("instances: %v", err)
+	}
+
+	held := make(chan struct{})
+	release := make(chan struct{})
+	go func() {
+		cache.mu.Lock()
+		close(held)
+		<-release
+		cache.mu.Unlock()
+	}()
+	<-held
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := cache.Instances(context.Background(), "agg")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("instances: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a cache hit blocked on the coordinator mutex")
+	}
+	close(release)
+	if got := inner.count(); got != 1 {
+		t.Fatalf("backend lookups = %d, want the hit served from the cache", got)
+	}
+}
+
+// TestCachingCoordinatorKeepsAnInvalidationThatLandedDuringARefresh pins K-4: an
+// event that arrives while a lookup is in flight must not be stamped over when the
+// lookup finishes.
+func TestCachingCoordinatorKeepsAnInvalidationThatLandedDuringARefresh(t *testing.T) {
+	inner := &countingCoordinator{
+		instances: []ServiceInstance{{ID: "a", Service: "agg"}},
+		block:     make(chan struct{}),
+		observe:   make(chan context.Context, 8),
+	}
+	cache := NewCachingCoordinator(inner, time.Minute)
+
+	first := make(chan error, 1)
+	go func() {
+		_, err := cache.Instances(context.Background(), "agg")
+		first <- err
+	}()
+	<-inner.observe
+
+	// The registration lands inside the refresh window.
+	if err := cache.Register(context.Background(), ServiceInstance{ID: "b", Service: "agg"}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	close(inner.block)
+	if err := <-first; err != nil {
+		t.Fatalf("instances: %v", err)
+	}
+
+	// The event must still be visible, so the next lookup refreshes instead of
+	// serving the list the refresh was already fetching when it arrived.
+	if _, err := cache.Instances(context.Background(), "agg"); err != nil {
+		t.Fatalf("instances: %v", err)
+	}
+	if got := inner.count(); got != 2 {
+		t.Fatalf("backend lookups = %d, want the invalidation to survive the refresh", got)
+	}
 }
 
 func TestCachingCoordinatorForwardsHeartbeatFastPathAndTTL(t *testing.T) {

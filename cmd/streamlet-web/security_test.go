@@ -125,11 +125,38 @@ func TestIndexSetsSecurityHeaders(t *testing.T) {
 	}
 }
 
+// TestIndexCSPPinsTheInlineBlocks is the guard for the hash-based policy: the
+// page is only allowed to run the two blocks it was assembled with, which holds
+// only while the hashes in the header are those of the bytes actually served.
+func TestIndexCSPPinsTheInlineBlocks(t *testing.T) {
+	for _, block := range []struct {
+		tag       string
+		directive string
+	}{
+		{"script", "script-src"},
+		{"style", "style-src"},
+	} {
+		open := "<" + block.tag + ">"
+		start := strings.Index(indexHTML, open)
+		end := strings.Index(indexHTML, "</"+block.tag+">")
+		if start < 0 || end < start {
+			t.Fatalf("index has no <%s> block", block.tag)
+		}
+		want := block.directive + " 'sha256-" + inlineHash([]byte(indexHTML[start+len(open):end])) + "'"
+		if !strings.Contains(indexCSP, want) {
+			t.Fatalf("CSP %q does not pin the served <%s> block (%q)", indexCSP, block.tag, want)
+		}
+	}
+	if strings.Contains(indexCSP, "unsafe-inline") {
+		t.Fatalf("CSP %q still allows unsafe-inline", indexCSP)
+	}
+}
+
 // TestIndexHasNoInlineEventHandlers is the structural guard for the XSS fix: row
 // actions must stay data attributes dispatched by one delegated listener, so a
 // crafted id can never land in an event-handler attribute.
 func TestIndexHasNoInlineEventHandlers(t *testing.T) {
-	for _, attr := range []string{"onclick=", "onchange=", "onerror=", "onload=", "javascript:"} {
+	for _, attr := range []string{"onclick=", "onchange=", "onerror=", "onload=", "javascript:", " style="} {
 		if strings.Contains(indexHTML, attr) {
 			t.Fatalf("index template still contains %q", attr)
 		}

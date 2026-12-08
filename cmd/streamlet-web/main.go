@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -18,24 +19,31 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/itoolkits/streamlet/cluster"
 	clustermysql "github.com/itoolkits/streamlet/cluster/mysql"
+	"github.com/itoolkits/streamlet/internal/safeurl"
 	prommetrics "github.com/itoolkits/streamlet/metrics/prometheus"
 )
 
 type config struct {
-	HTTPAddr         string
-	AuthToken        string
-	TrustedOrigins   string
-	MySQLDSN         string
-	TablePrefix      string
-	CoordinatorTable string
-	WorkerID         string
-	WorkerService    string
-	WorkerAddr       string
-	WorkerRPCAddr    string
+	HTTPAddr          string
+	AuthToken         string
+	TrustedOrigins    string
+	MySQLDSN          string
+	TablePrefix       string
+	CoordinatorTable  string
+	WorkerID          string
+	WorkerService     string
+	WorkerAddr        string
+	WorkerRPCAddr     string
+	DorisAllowedHosts string
+	DorisDenyPrivate  bool
 }
 
 func main() {
 	cfg := parseConfig()
+	dorisURLPolicy = safeurl.Policy{
+		AllowedHosts: splitList(cfg.DorisAllowedHosts),
+		AllowPrivate: !cfg.DorisDenyPrivate,
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -134,6 +142,8 @@ func parseConfig() config {
 	flag.StringVar(&cfg.WorkerService, "worker-service", envString("STREAMLET_WEB_WORKER_SERVICE", "metrics"), "worker service name")
 	flag.StringVar(&cfg.WorkerAddr, "worker-addr", envString("STREAMLET_WEB_WORKER_ADDR", ""), "worker HTTP address")
 	flag.StringVar(&cfg.WorkerRPCAddr, "worker-rpc-addr", envString("STREAMLET_WEB_WORKER_RPC_ADDR", ""), "worker RPC address")
+	flag.StringVar(&cfg.DorisAllowedHosts, "doris-allowed-hosts", envString("STREAMLET_WEB_DORIS_ALLOWED_HOSTS", ""), "comma-separated hosts or CIDRs a cluster may use as Doris FE, including loopback and link-local addresses that are refused by default")
+	flag.BoolVar(&cfg.DorisDenyPrivate, "doris-deny-private", envBool("STREAMLET_WEB_DORIS_DENY_PRIVATE", false), "also refuse private-network Doris FE addresses; they are allowed by default because the FE normally lives on one")
 	flag.Parse()
 	return cfg
 }
@@ -146,6 +156,7 @@ func openRepository(ctx context.Context, cfg config) (Repository, *sql.DB, error
 	if err != nil {
 		return nil, nil, err
 	}
+	clustermysql.TunePool(db)
 	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := db.PingContext(pingCtx); err != nil {
@@ -176,6 +187,18 @@ func envString(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func envBool(key string, fallback bool) bool {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		return fallback
+	}
+	return parsed
 }
 
 func splitList(value string) []string {

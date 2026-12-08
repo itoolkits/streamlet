@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -92,5 +93,30 @@ func TestTCPSourceCanDecode(t *testing.T) {
 	}
 	if got != "hello" {
 		t.Fatalf("decoded value = %q", got)
+	}
+}
+
+// TestTCPSourceStopsOnCancel: Scan blocks inside Read, which nothing but
+// closing the connection interrupts, so a cancelled pipeline used to wait for
+// the peer to hang up.
+func TestTCPSourceStopsOnCancel(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	source := TCPSource("tcp", server, func(data []byte) (Record, error) {
+		return Data("tcp", string(data)), nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- source.Run(ctx, func(Record) error { return nil })
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("tcp source = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("tcp source did not stop after cancel")
 	}
 }

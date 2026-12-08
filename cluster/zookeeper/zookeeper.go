@@ -109,6 +109,13 @@ func (c *Coordinator) Unregister(ctx context.Context, id string) error {
 	return nil
 }
 
+// UnregisterInstance deletes the instance's own node from the instance the caller
+// already holds, so closing a registration costs one delete instead of walking
+// every service to find it.
+func (c *Coordinator) UnregisterInstance(ctx context.Context, instance cluster.ServiceInstance) error {
+	return c.Client.Delete(ctx, c.instancePath(instance.Service, instance.ID))
+}
+
 func (c *Coordinator) Instances(ctx context.Context, service string) ([]cluster.ServiceInstance, error) {
 	if service == "" {
 		return c.allInstances(ctx)

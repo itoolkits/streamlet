@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 )
@@ -40,7 +41,10 @@ func (m *MemoryStore) Save(ctx context.Context, key string, snapshot Snapshot) e
 		snapshot.CreatedAt = time.Now()
 	}
 	m.mu.Lock()
-	m.data[key] = snapshot
+	// Copy what the caller handed in. Data and Meta are references, so storing
+	// them as they are lets a caller that reuses its buffer — or keeps editing
+	// the map it passed — silently rewrite a state that was already saved.
+	m.data[key] = cloneSnapshot(snapshot)
 	m.mu.Unlock()
 	return nil
 }
@@ -51,6 +55,11 @@ func (m *MemoryStore) Load(ctx context.Context, key string) (Snapshot, bool, err
 	}
 	m.mu.RLock()
 	snapshot, ok := m.data[key]
+	if ok {
+		// Hand out a copy for the same reason Save takes one: a caller that mutates
+		// what it loaded must not be editing the stored state.
+		snapshot = cloneSnapshot(snapshot)
+	}
 	m.mu.RUnlock()
 	return snapshot, ok, nil
 }
@@ -65,6 +74,8 @@ func (m *MemoryStore) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
+// Keys returns the keys in sorted order, so a caller that diffs or checkpoints
+// them gets the same sequence on every call instead of the map's random one.
 func (m *MemoryStore) Keys(ctx context.Context) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -75,5 +86,21 @@ func (m *MemoryStore) Keys(ctx context.Context) ([]string, error) {
 		keys = append(keys, key)
 	}
 	m.mu.RUnlock()
+	sort.Strings(keys)
 	return keys, nil
+}
+
+func cloneSnapshot(snapshot Snapshot) Snapshot {
+	clone := snapshot
+	if snapshot.Data != nil {
+		clone.Data = make([]byte, len(snapshot.Data))
+		copy(clone.Data, snapshot.Data)
+	}
+	if len(snapshot.Meta) > 0 {
+		clone.Meta = make(map[string]string, len(snapshot.Meta))
+		for key, value := range snapshot.Meta {
+			clone.Meta[key] = value
+		}
+	}
+	return clone
 }

@@ -94,6 +94,13 @@ func (c *Coordinator) Unregister(ctx context.Context, id string) error {
 	return nil
 }
 
+// UnregisterInstance deletes the instance's own key from the instance the caller
+// already holds, so closing a registration costs one delete instead of reading
+// and decoding the whole service prefix.
+func (c *Coordinator) UnregisterInstance(ctx context.Context, instance cluster.ServiceInstance) error {
+	return c.Client.Delete(ctx, c.instanceKey(instance.Service, instance.ID))
+}
+
 func (c *Coordinator) Instances(ctx context.Context, service string) ([]cluster.ServiceInstance, error) {
 	items, err := c.Client.GetPrefix(ctx, c.servicePrefix(service))
 	if err != nil {

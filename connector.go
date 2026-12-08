@@ -64,6 +64,11 @@ func FileSink(name string, file *os.File, encode RecordEncoder) Sink {
 func TCPSource(name string, conn net.Conn, decode RecordDecoder) Source {
 	return NewSource(name, func(ctx context.Context, emit func(Record) error) error {
 		defer conn.Close()
+		// scanner.Scan blocks inside Read, which nothing but closing the
+		// connection can interrupt: without this a cancelled pipeline had to wait
+		// for the peer to hang up.
+		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		defer stop()
 		scanner := bufio.NewScanner(conn)
 		for scanner.Scan() {
 			record, err := decode(scanner.Bytes())
@@ -74,7 +79,15 @@ func TCPSource(name string, conn net.Conn, decode RecordDecoder) Source {
 				return err
 			}
 		}
-		return scanner.Err()
+		if err := scanner.Err(); err != nil {
+			// The close that unblocked the read is this cancellation, not a
+			// connection failure.
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		return nil
 	})
 }
 

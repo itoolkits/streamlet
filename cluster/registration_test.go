@@ -18,6 +18,7 @@ type recordingCoordinator struct {
 	present      bool
 	heartbeatErr error
 	registerErr  error
+	lastWritten  ServiceInstance
 	beat         chan struct{}
 }
 
@@ -25,15 +26,23 @@ func newRecordingCoordinator() *recordingCoordinator {
 	return &recordingCoordinator{beat: make(chan struct{}, 64)}
 }
 
-func (c *recordingCoordinator) Register(context.Context, ServiceInstance) error {
+func (c *recordingCoordinator) Register(_ context.Context, instance ServiceInstance) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.registers++
+	c.lastWritten = instance
 	if c.registerErr != nil {
 		return c.registerErr
 	}
 	c.present = true
 	return nil
+}
+
+// lastRegister reports the instance the most recent Register call was handed.
+func (c *recordingCoordinator) lastRegister() (ServiceInstance, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastWritten, c.registers > 0
 }
 
 func (c *recordingCoordinator) Heartbeat(context.Context, string) error {
@@ -248,13 +257,15 @@ func TestRegisterRejectsMissingIDAndCoordinator(t *testing.T) {
 	}
 }
 
-// fastCoordinator implements InstanceHeartbeater, the path that avoids scanning
-// the whole registry to renew one instance.
+// fastCoordinator implements InstanceHeartbeater and InstanceUnregistrar, the
+// paths that avoid scanning the whole registry to renew or remove one instance.
 type fastCoordinator struct {
 	*recordingCoordinator
-	mu       sync.Mutex
-	fastBeat int
-	seen     ServiceInstance
+	mu           sync.Mutex
+	fastBeat     int
+	seen         ServiceInstance
+	fastUnreg    int
+	unregistered ServiceInstance
 }
 
 func (c *fastCoordinator) HeartbeatInstance(_ context.Context, instance ServiceInstance) error {
@@ -269,10 +280,24 @@ func (c *fastCoordinator) HeartbeatInstance(_ context.Context, instance ServiceI
 	return nil
 }
 
+func (c *fastCoordinator) UnregisterInstance(_ context.Context, instance ServiceInstance) error {
+	c.mu.Lock()
+	c.fastUnreg++
+	c.unregistered = instance
+	c.mu.Unlock()
+	return nil
+}
+
 func (c *fastCoordinator) counts2() (int, ServiceInstance) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.fastBeat, c.seen
+}
+
+func (c *fastCoordinator) unregisterCounts() (int, ServiceInstance) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.fastUnreg, c.unregistered
 }
 
 func TestRegistrationPrefersInstanceHeartbeat(t *testing.T) {
@@ -308,6 +333,93 @@ func TestDefaultIntervalTracksBackendTTL(t *testing.T) {
 	// The floor keeps a tiny TTL from turning into a busy loop.
 	if got := defaultInterval(NewMemoryCoordinator(time.Millisecond)); got != 100*time.Millisecond {
 		t.Fatalf("interval = %v, want the 100ms floor", got)
+	}
+}
+
+// TestRegistrationStampsAFreshTimeOnReRegistration pins K-5: every backend only
+// fills in UpdatedAt when it is zero, so re-registering the construction-time
+// value after an expiry writes a registration that is already older than the TTL
+// and gets filtered out of routing again at once.
+func TestRegistrationStampsAFreshTimeOnReRegistration(t *testing.T) {
+	coordinator := newRecordingCoordinator()
+	registered := time.Now().Add(-time.Hour)
+	reg, err := Register(context.Background(), coordinator, ServiceInstance{ID: "a", Service: "agg", UpdatedAt: registered},
+		WithHeartbeatInterval(time.Millisecond))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	defer reg.Close()
+
+	// The backend collected the entry behind our back, so the next beat re-registers.
+	coordinator.mu.Lock()
+	coordinator.present = false
+	coordinator.mu.Unlock()
+
+	deadline := time.After(2 * time.Second)
+	for {
+		if instance, ok := coordinator.lastRegister(); ok && instance.UpdatedAt.After(registered) {
+			if reg.Instance().UpdatedAt.IsZero() {
+				t.Fatal("Instance() reports a zero timestamp")
+			}
+			return
+		}
+		select {
+		case <-deadline:
+			instance, _ := coordinator.lastRegister()
+			t.Fatalf("re-registered instance = %#v, want a timestamp newer than the construction-time %v", instance, registered)
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+// TestRegistrationStampsAFreshTimeOnTheFastHeartbeat covers the same guarantee on
+// the InstanceHeartbeater path, which is the one every real backend implements.
+func TestRegistrationStampsAFreshTimeOnTheFastHeartbeat(t *testing.T) {
+	coordinator := &fastCoordinator{recordingCoordinator: newRecordingCoordinator()}
+	registered := time.Now().Add(-time.Hour)
+	reg, err := Register(context.Background(), coordinator, ServiceInstance{ID: "a", Service: "agg", UpdatedAt: registered},
+		WithHeartbeatInterval(time.Millisecond))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	defer reg.Close()
+
+	deadline := time.After(2 * time.Second)
+	for {
+		if fast, seen := coordinator.counts2(); fast > 0 && seen.UpdatedAt.After(registered) {
+			return
+		}
+		select {
+		case <-deadline:
+			_, seen := coordinator.counts2()
+			t.Fatalf("HeartbeatInstance got %#v, want a timestamp newer than the construction-time %v", seen, registered)
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+// TestRegistrationCloseUsesTheInstanceUnregisterFastPath pins the perf item: a
+// key-value backend otherwise reads and decodes the whole registry to find the one
+// key it already knows.
+func TestRegistrationCloseUsesTheInstanceUnregisterFastPath(t *testing.T) {
+	coordinator := &fastCoordinator{recordingCoordinator: newRecordingCoordinator()}
+	instance := ServiceInstance{ID: "a", Service: "agg"}
+	reg, err := Register(context.Background(), coordinator, instance)
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if err := reg.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	fast, seen := coordinator.unregisterCounts()
+	if fast != 1 {
+		t.Fatalf("UnregisterInstance calls = %d, want 1", fast)
+	}
+	if seen.ID != instance.ID || seen.Service != instance.Service {
+		t.Fatalf("UnregisterInstance got %#v, want the registered instance", seen)
+	}
+	if _, _, idOnly := coordinator.counts(); idOnly != 0 {
+		t.Fatalf("id-only Unregister calls = %d, want 0 when the fast path exists", idOnly)
 	}
 }
 
